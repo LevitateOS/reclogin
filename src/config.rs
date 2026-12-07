@@ -6,7 +6,11 @@
 //!   login screen;
 //! - `autologin_session`: the session (`.desktop` file name without the
 //!   ending) for automatic login;
-//! - `guest`: `on` or `off` (default `on`), whether the guest entry is offered;
+//! - `guest`: `on` or `off` (default `off`), whether the guest entry is
+//!   offered;
+//! - `guest_rules_check`: `on` or `off` (default `on`), whether the guest is
+//!   offered only when its polkit rule is read before every other rule file
+//!   (`reclogind`'s `guest.rs`, "the polkit order");
 //! - `idle_seconds`: switch the display off after this many seconds without
 //!   input; `0` never.
 //!
@@ -22,6 +26,9 @@ pub struct Config {
     pub autologin: Option<String>,
     pub autologin_session: Option<String>,
     pub guest: bool,
+    /// `false` only by `guest_rules_check = off`: the guest is offered even
+    /// when another polkit rule file is read before the guest's.
+    pub guest_rules_check: bool,
     /// `None`: not set, the system's own idle setting applies.
     pub idle_seconds: Option<u64>,
 }
@@ -31,7 +38,8 @@ impl Default for Config {
         Config {
             autologin: None,
             autologin_session: None,
-            guest: true,
+            guest: false,
+            guest_rules_check: true,
             idle_seconds: None,
         }
     }
@@ -94,6 +102,13 @@ impl Config {
                     "off" | "no" | "false" => config.guest = false,
                     _ => problems.push(format!(
                         "line {at}: guest must be on or off, not {value:?}; ignored"
+                    )),
+                },
+                "guest_rules_check" => match value {
+                    "on" | "yes" | "true" => config.guest_rules_check = true,
+                    "off" | "no" | "false" => config.guest_rules_check = false,
+                    _ => problems.push(format!(
+                        "line {at}: guest_rules_check must be on or off, not {value:?}; ignored"
                     )),
                 },
                 "idle_seconds" => match value.parse::<u64>() {

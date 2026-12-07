@@ -9,8 +9,10 @@
 //!
 //! Who does what:
 //!
-//! - `reclogind` at start ([`at_start`]): reads the setting and checks that
-//!   the account is really the guest. Then ([`Daemon::start_guest_cleanup`])
+//! - `reclogind` at start ([`at_start`]): reads the setting, checks that
+//!   the account is really the guest and that the guest's polkit rule is
+//!   the first rule file polkit reads ([`rules_first`]; override
+//!   `guest_rules_check = off`). Then ([`Daemon::start_guest_cleanup`])
 //!   the cleanup runs in a child process, `reclogind --guest-cleanup`, also
 //!   with the entry switched off (so that leftovers go), with the search for
 //!   set-id files of the guest on every file system that allows them (only
@@ -21,7 +23,8 @@
 //!   failed; otherwise a session worker is started with `start_guest`.
 //! - The session worker ([`worker_login`]): takes the guest lock, runs the
 //!   cleanup (without the login service), mounts the home and fills it as
-//!   the guest, runs PAM's `reclogin-guest` service for the account `guest`
+//!   the guest, checks the polkit order again ([`rules_first`]; a rule file
+//!   added since the start is caught here), runs PAM's `reclogin-guest` service for the account `guest`
 //!   only and without a conversation, then the usual path (`session::run`:
 //!   console, X or Wayland, the desktop, its end). The desktop and the X
 //!   server of a guest make no set-id file (`nosetid.rs`). After the session
@@ -381,10 +384,10 @@ fn account_ok() -> bool {
     ok
 }
 
-/// At `reclogind`'s start, before the screen is shown: the setting and the
-/// account. The cleanup itself is started by `run` right after
-/// ([`Daemon::start_guest_cleanup`]), also with the entry switched off, but
-/// never for an account that is not the guest.
+/// At `reclogind`'s start, before the screen is shown: the setting, the
+/// account and the polkit order ([`rules_first`]). The cleanup itself is
+/// started by `run` right after ([`Daemon::start_guest_cleanup`]), also with
+/// the entry switched off, but never for an account that is not the guest.
 pub fn at_start(config: &Config) -> Setting {
     let account_ok = match account() {
         Ok(_) => true,
@@ -394,12 +397,128 @@ pub fn at_start(config: &Config) -> Setting {
         }
     };
     if !config.guest {
-        log(WHO, "the Guest entry is switched off (guest = off)");
+        log(
+            WHO,
+            "the Guest entry is switched off (guest = off); write `guest = on` in /etc/reclogin.conf and restart the login screen to offer it",
+        );
         Setting::Off
-    } else if account_ok {
-        Setting::On
-    } else {
+    } else if !account_ok || !rules_first_logged(config.guest_rules_check) {
         Setting::Unavailable
+    } else {
+        Setting::On
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the polkit order
+
+/// The folders polkit reads rule files from, in its order (polkit 127 on
+/// LevitateOS and Alpine's polkitd on AcornOS read the same four). Rule files
+/// run in the byte order of their base names; for a name found in more than
+/// one folder, every file of that name runs, and the first folder's file
+/// runs first. So for the guest's name, the first folder's file is the one
+/// that answers first, and the guard checks that one.
+const RULES_DIRS: [&str; 4] = [
+    "/etc/polkit-1/rules.d",
+    "/run/polkit-1/rules.d",
+    "/usr/local/share/polkit-1/rules.d",
+    "/usr/share/polkit-1/rules.d",
+];
+/// The guest's rule (`dist/guest/00-reclogin-guest.rules`): an allow list
+/// that answers every question about the guest, so it must be read first.
+const RULES_NAME: &str = "00-reclogin-guest.rules";
+const RULES_SHIPPED: &str = "/usr/share/polkit-1/rules.d/00-reclogin-guest.rules";
+/// The end of the way forward in every refusal line.
+const RULES_OVERRIDE: &str = "or set \"guest_rules_check = off\" in /etc/reclogin.conf to offer the guest anyway. Then restart the login screen.";
+
+/// [`rules_first`], with its failure logged; `check` is
+/// `guest_rules_check`. `true`: the guest may be offered.
+fn rules_first_logged(check: bool) -> bool {
+    if !check {
+        log(
+            WHO,
+            "guest_rules_check = off: the guest is offered without checking that its polkit rule is read first",
+        );
+        return true;
+    }
+    match rules_first() {
+        Ok(()) => true,
+        Err(line) => {
+            log(WHO, format_args!("Guest is off: {line}"));
+            false
+        }
+    }
+}
+
+/// Whether the guest's polkit rule decides for the guest: across
+/// [`RULES_DIRS`], the first rule file polkit reads is [`RULES_NAME`], and
+/// the file of that name polkit runs first is the shipped one (that path, or
+/// a file with the same bytes). Names and bytes only: what another
+/// rule file does is never judged, so a harmless rule that sorts first also
+/// fails the check. A folder that cannot be read for a reason other than
+/// "missing" fails it too. `Err`: the line for the log, without its start.
+pub fn rules_first() -> Result<(), String> {
+    // For each name, the file polkit runs first: the first folder's.
+    let mut read: std::collections::BTreeMap<Vec<u8>, std::path::PathBuf> =
+        std::collections::BTreeMap::new();
+    for dir in RULES_DIRS {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "the polkit rule folder {dir} cannot be read ({e}), so it is not known which rule polkit reads first. Make the folder readable to root; {RULES_OVERRIDE}"
+                ))
+            }
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                format!(
+                    "the polkit rule folder {dir} cannot be read ({e}), so it is not known which rule polkit reads first. Make the folder readable to root; {RULES_OVERRIDE}"
+                )
+            })?;
+            let name = entry.file_name();
+            if !name.as_bytes().ends_with(b".rules") {
+                continue;
+            }
+            read.entry(name.as_bytes().to_vec())
+                .or_insert_with(|| entry.path());
+        }
+    }
+    let ours = read.get(RULES_NAME.as_bytes()).cloned();
+    let Some(ours) = ours else {
+        return Err(format!(
+            "the guest's polkit rule {RULES_SHIPPED} is missing, so nothing limits what the guest may do. Install the login-screen package again; {RULES_OVERRIDE}"
+        ));
+    };
+    if let Some((_, first)) = read.iter().next() {
+        if *first != ours {
+            return Err(format!(
+                "polkit reads {} before the guest's rule {}. This check looks at file names only, not at what the rule does, so a rule there could allow the guest more than its allow list. Rename that file so it sorts after {RULES_NAME}; {RULES_OVERRIDE}",
+                first.display(),
+                ours.display()
+            ));
+        }
+    }
+    if ours == Path::new(RULES_SHIPPED) {
+        return Ok(());
+    }
+    let replaced = |why: String| {
+        format!(
+            "{} replaces the shipped guest rule and {why}. Remove it (the shipped rule in /usr/share/polkit-1/rules.d is the guest's limits); {RULES_OVERRIDE}",
+            ours.display()
+        )
+    };
+    let shipped = fs::read(RULES_SHIPPED).map_err(|e| {
+        replaced(format!(
+            "the shipped rule {RULES_SHIPPED} cannot be read ({e})"
+        ))
+    })?;
+    let local = fs::read(&ours).map_err(|e| replaced(format!("cannot be read ({e})")))?;
+    if local == shipped {
+        Ok(())
+    } else {
+        Err(replaced("differs from it".to_string()))
     }
 }
 
@@ -2392,6 +2511,7 @@ pub fn worker_login(
     session: &SessionRef,
     console: u32,
     wait: bool,
+    rules_check: bool,
 ) -> Result<()> {
     let fail = |text: &str| channel.send(&FromWorker::Failed { text: text.into() }, &[]);
 
@@ -2454,6 +2574,11 @@ pub fn worker_login(
             log(WHO, "cancelled before the guest's PAM session");
             Ok(())
         }
+        // The polkit order again, right before PAM's `reclogin-guest` opens:
+        // a rule file added since `reclogind` started is caught at this
+        // login, not only at the next start. The home made above goes with
+        // the cleanup below.
+        Ok(()) if !rules_first_logged(rules_check) => fail(UNAVAILABLE).map_err(Into::into),
         Ok(()) => log_in(channel, signals, &account, &plan, console),
     };
 

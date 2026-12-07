@@ -30,7 +30,7 @@ storage that is overwritten after use (see "Secrets on the way").
 
 | File | Read by | What |
 |---|---|---|
-| `/etc/reclogin.conf` | reclogind | `key = value` lines: `autologin`, `autologin_session`, `guest` (`on`/`off`, default `on`), `idle_seconds`. Unknown keys are reported and ignored. `autologin` and `autologin_session`: see "Automatic login". |
+| `/etc/reclogin.conf` | reclogind | `key = value` lines: `autologin`, `autologin_session`, `guest` (`on`/`off`, default `off`), `guest_rules_check` (`on`/`off`, default `on`; see "The guest's polkit rule is read first"), `idle_seconds`. Unknown keys are reported and ignored. `autologin` and `autologin_session`: see "Automatic login". |
 | `/etc/passwd`, `/etc/shells` | reclogind | The users in the list: uid 1000 to 60000, a shell from `/etc/shells` when it exists, an existing home. |
 | `/usr/share/wayland-sessions/*.desktop`, `/usr/share/xsessions/*.desktop` | reclogind | The sessions. Not offered: `Hidden=true` or `NoDisplay=true`, a `TryExec` or an `Exec` program that does not exist. A Wayland and an X file of the same name (file name or `Name=`): the Wayland one. |
 | `/etc/X11/xorg.conf.d/*.conf` | reclogind | `XkbLayout`, `XkbVariant`, `XkbModel`, `XkbOptions` (both OSes: the installer's `x11-keyboard` writes `00-keyboard.conf`); a comma list is several layouts; `us` without them. Names from `/usr/share/X11/xkb/rules/evdev.xml`. |
@@ -500,7 +500,36 @@ As `docs/reclogin-guest.md` says, with the owner's decisions of 2026-11-15
 (`src/bin/reclogind/guest.rs`). One fixed account, `guest`, uid and gid
 60600, home `/run/reclogin/guest`, locked (`!*`), made by the sysusers line
 in `dist/sysusers/reclogin.conf`, never at login. `guest = on|off` in
-`/etc/reclogin.conf` (default `on`, `config.rs`).
+`/etc/reclogin.conf` (default `off`, `config.rs`; the installer's
+`recsetup --guest` writes `guest = on`).
+
+### The guest's polkit rule is read first
+
+The guest's polkit rule, `/usr/share/polkit-1/rules.d/00-reclogin-guest.rules`,
+is an allow list that answers every question about the guest. polkit runs
+rule files in the byte order of their base names across four folders
+(`/etc/polkit-1/rules.d`, `/run/polkit-1/rules.d`,
+`/usr/local/share/polkit-1/rules.d`, `/usr/share/polkit-1/rules.d`; for a
+name in more than one folder, every file of it runs and the first folder's
+file runs first), and the first answer decides. A rule read earlier that says yes to every active local user (the
+desktop recipes' `50-levitateos-desktop.rules`, `50-acornos-desktop.rules`,
+`50-levitateos-plasma.rules`) would decide for the guest too, so the name
+starts with `00-`.
+
+reclogind checks this (`guest::rules_first`) at start and again in the
+guest's worker right before PAM's `reclogin-guest` opens (after the lock,
+the cleanup and the home; a refusal there unmounts the home again), so a rule file added
+since the start is caught at the next guest login. It passes when the first
+name is `00-reclogin-guest.rules` and the file of that name polkit runs first
+is the shipped one (that path, or a file with the same bytes). Otherwise the
+Guest entry is not available, a guest login is refused with "The guest
+session is not available.", and one log line starting `Guest is off:` names
+the file and the way forward (rename it, remove an `/etc` copy that differs,
+or `guest_rules_check = off`). Names and bytes only: what an earlier rule
+does is never judged, so a harmless early rule also turns the guest off. A
+folder that cannot be read for a reason other than "missing" fails the
+check. Not caught: a rule dropped in while a guest session runs (polkit
+reloads at once; that needs root).
 
 The account is used only when it is exactly that: uid and gid 60600, that
 home, no other account with uid 60600, and a shadow password starting with
@@ -510,7 +539,7 @@ of it is swept.
 
 ### Step by step
 
-1. **reclogind starts.** It checks the account. When it is the guest, it
+1. **reclogind starts.** It checks the account and the polkit order. When it is the guest, it
    takes the guest lock and starts the cleanup (below) in a child process,
    `reclogind --guest-cleanup --setid-walk`, which gets the lock as
    descriptor 3; also with `guest = off`. The main process stays
@@ -529,7 +558,9 @@ of it is swept.
    fails like a wrong password, before PAM, and the worker refuses the name
    `guest` and uid 60600 in the normal `reclogin` service as well. Otherwise
    the session is chosen as for a person and a worker is started with
-   `start_guest {session, console, wait}`; `wait` is set only for the
+   `start_guest {session, console, wait, rules_check}` (`rules_check`: the
+   worker checks the polkit order again right before PAM; off only with
+   `guest_rules_check = off`); `wait` is set only for the
    automatic login, which comes while the start's cleanup runs and waits up
    to 110 seconds for it.
 3. **The worker takes the guest lock** (`/run/reclogin/guest.lock`, `flock`,
@@ -664,7 +695,7 @@ may not look into.
 | `dist/pam/reclogin-guest.levitateos`, `dist/pam/reclogin-guest.acornos` | `/etc/pam.d/reclogin-guest` | 4 |
 | `dist/guest/50-reclogin-guest.limits.conf` | `/etc/security/limits.d/50-reclogin-guest.conf` | 3 |
 | `dist/guest/50-reclogin-guest.sshd.conf` | `/etc/ssh/sshd_config.d/50-reclogin-guest.conf` | 4 |
-| `dist/guest/50-reclogin-guest.rules` (an allow list: everything not on it is refused for the guest; no admin step) | `/usr/share/polkit-1/rules.d/50-reclogin-guest.rules` | 1 (decisions 3 and 4) |
+| `dist/guest/00-reclogin-guest.rules` (an allow list: everything not on it is refused for the guest; no admin step; the name sorts before every other rule file, see "The guest's polkit rule is read first") | `/usr/share/polkit-1/rules.d/00-reclogin-guest.rules` | 1 (decisions 3 and 4) |
 | `dist/guest/user@60600.service.d/50-reclogin-guest.conf` (LevitateOS only) | `/usr/lib/systemd/system/user@60600.service.d/50-reclogin-guest.conf` | 1 |
 | `dist/guest/reclogin-guest-notice` | `/usr/libexec/reclogin/reclogin-guest-notice`, mode 0755 | 5 |
 | `dist/guest/guest-home/` | `/usr/share/reclogin/guest-home/` (the guest defaults tree; desktop recipes add their own files) | 2, 5 |
@@ -1040,7 +1071,8 @@ Everything of `docs/reclogin-plan.md` after stage 1 except stages 2, 3, 4, 5 and
   (decision 2); a user whose home is encrypted or mounted by their password
   is not supported; a failed automatic login says why in one line and the
   logs (journal or syslog) say more;
-- stage 7 (above) is written and compile-checked, never run: no tmpfs was
+- stage 7 (above) is written and compile-checked, never run (the scenario
+  `guest-session` in `testing/install-tests` is its first run): no tmpfs was
   mounted, no sweep run, no file removed, no PAM module called. 
   `reclogind --end-user 60600` calling `TerminateUser` is written, never
   run (whether logind and elogind accept it from the one-shot with no

@@ -296,6 +296,7 @@ fn run(options: Options) -> Result<()> {
         logind,
     };
     daemon.login.guest = guest;
+    daemon.login.guest_rules_unchecked = !loaded.config.guest_rules_check;
     // The guest's cleanup at start, in a child process (`guest.rs`), before
     // the automatic login (which, for the guest, waits for it).
     daemon.start_guest_cleanup("at start");

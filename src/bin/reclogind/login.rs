@@ -117,6 +117,9 @@ pub struct Login {
     /// Whether `begin {who: guest}` may start a guest, set at start
     /// (`guest::at_start`); refused until then.
     pub(crate) guest: guest::Setting,
+    /// `guest_rules_check = off` in `/etc/reclogin.conf`: the guest's worker
+    /// does not check the polkit order again (`guest::rules_first`).
+    pub(crate) guest_rules_unchecked: bool,
     /// The guest's cleanup child (`guest.rs`).
     pub(crate) cleaner: guest::Cleaner,
 }
@@ -726,6 +729,7 @@ impl Daemon {
                 session,
                 console,
                 wait: entry == Entry::Automatic,
+                rules_check: !self.login.guest_rules_unchecked,
             });
         } else if entry == Entry::Automatic {
             w.send(&ToWorker::StartAuto {

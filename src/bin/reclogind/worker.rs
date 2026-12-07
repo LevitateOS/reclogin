@@ -80,12 +80,15 @@ pub enum ToWorker {
     /// account `guest`, PAM's `reclogin-guest` service, no conversation.
     /// `wait`: a cleanup that runs now is waited for (the automatic login
     /// at start, which comes while the start's cleanup runs); otherwise
-    /// the login is refused with "still being cleared".
+    /// the login is refused with "still being cleared". `rules_check`:
+    /// `guest_rules_check` of `/etc/reclogin.conf`, whether the worker
+    /// checks the polkit order again before PAM.
     StartGuest {
         session: SessionRef,
         console: u32,
         #[serde(default)]
         wait: bool,
+        rules_check: bool,
     },
     /// First message of the automatic login instead of `start`
     /// (`autologin.rs`): PAM's `reclogin-autologin` service, no
@@ -114,6 +117,7 @@ pub enum Command {
         session: SessionRef,
         console: u32,
         wait: bool,
+        rules_check: bool,
     },
     StartAuto {
         user: String,
@@ -146,12 +150,14 @@ pub fn receive(channel: &Channel) -> io::Result<Option<Command>> {
                 session,
                 console,
                 wait,
+                rules_check,
             },
             _,
         )) => Some(Command::StartGuest {
             session,
             console,
             wait,
+            rules_check,
         }),
         Some((
             ToWorker::StartAuto {
@@ -452,8 +458,16 @@ fn serve() -> Result<()> {
             session,
             console,
             wait,
+            rules_check,
         }) => {
-            return crate::guest::worker_login(&channel, &signals, &session, console, wait);
+            return crate::guest::worker_login(
+                &channel,
+                &signals,
+                &session,
+                console,
+                wait,
+                rules_check,
+            );
         }
         Some(Command::StartAuto {
             user,
