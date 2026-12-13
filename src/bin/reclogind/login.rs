@@ -78,8 +78,9 @@ const CLOSE_WITHIN: Duration = Duration::from_secs(60);
 /// How long a step the worker announced as not to be cut short (`hold`)
 /// keeps it from being killed.
 const HOLD_MOST: Duration = Duration::from_secs(120);
-/// How often a running session's desktop is looked at (has it ended?).
-const DESKTOP_LOOK_MS: libc::c_int = 30000;
+/// How often a running session's desktop is looked at (has it ended?). Short, so
+/// a worker that hangs after its desktop ended is noticed within seconds.
+const DESKTOP_LOOK_MS: libc::c_int = 5000;
 const KDGETMODE: libc::c_ulong = 0x4B3B;
 const KDSETMODE: libc::c_ulong = 0x4B3A;
 
