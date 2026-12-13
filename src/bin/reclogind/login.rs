@@ -79,7 +79,7 @@ const CLOSE_WITHIN: Duration = Duration::from_secs(60);
 /// keeps it from being killed.
 const HOLD_MOST: Duration = Duration::from_secs(120);
 /// How often a running session's desktop is looked at (has it ended?).
-const DESKTOP_LOOK_MS: libc::c_int = 2000;
+const DESKTOP_LOOK_MS: libc::c_int = 30000;
 const KDGETMODE: libc::c_ulong = 0x4B3B;
 const KDSETMODE: libc::c_ulong = 0x4B3A;
 

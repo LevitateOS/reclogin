@@ -18,7 +18,7 @@ use crate::{Greeter, WHO};
 /// A typed password or user name is cleared after this long without input.
 const CLEAR_AFTER: Duration = Duration::from_secs(60);
 /// How often the connectors are looked at again.
-const RESCAN_EVERY: Duration = Duration::from_secs(3);
+const RESCAN_EVERY: Duration = Duration::from_secs(30);
 
 pub struct Watch {
     /// The last key, pointer motion, click or touch.
