@@ -67,9 +67,9 @@ const OUTBOX_MAX: usize = 64;
 /// A greeter whose queue has not moved for this long is hung.
 const STUCK_AFTER: Duration = Duration::from_secs(5);
 /// How often a shown greeter is asked whether it is alive.
-const PING_EVERY: Duration = Duration::from_secs(10);
+const PING_EVERY: Duration = Duration::from_secs(3);
 /// How long it has to answer.
-const PONG_WITHIN: Duration = Duration::from_secs(25);
+const PONG_WITHIN: Duration = Duration::from_secs(10);
 /// How long a greeter with its display and state has to say `ready`.
 const READY_WITHIN: Duration = Duration::from_secs(60);
 /// The longest PAM or service text sent, in characters; JSON escaping can
