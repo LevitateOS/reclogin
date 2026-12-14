@@ -23,7 +23,7 @@
       { "d": "M4.1 20.5c4.8-2.5 10.9-2.5 15.7-.2", "stroke_width": 1.9 }
     ]
   },
-  "background": "background.png",
+  "backgrounds": ["tree.png", "balloon.png", "greenhouse.png"],
   "fonts": {
     "files": ["Newsreader.ttf", "Newsreader-Italic.ttf", "NewsreaderDisplay.ttf", "NewsreaderDisplay-Italic.ttf", "InstrumentSans.ttf"],
     "serif": "Newsreader",

@@ -52,13 +52,16 @@ const WHO: &str = "reclogin-greeter";
 const USAGE: &str = "usage: reclogin-greeter [--no-sandbox]
        reclogin-greeter --render-png FILE --brand-dir DIR [--size WxH] [--state FILE.json]
                         [--at 'YYYY-MM-DD HH:MM'] [--typed N] [--second-screen]
+                        [--background NAME]
 
 Without arguments it is started by reclogind, which passes its socket and
 has locked it down; --no-sandbox (passed by `reclogind --no-sandbox`) lets it
 run without that lock-down. --render-png draws one frame of the login screen to FILE and exits; it opens
 no device and no socket. --size defaults to 1920x1080, --state to a built-in
 sample, --at to now, --typed (characters in the password field) to 12.
---second-screen draws what the other monitors show instead of the login.";
+--second-screen draws what the other monitors show instead of the login.
+--background NAME shows that one of brand.json's `backgrounds` (default: the
+first); without --render-png one is picked at random at every start.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -101,6 +104,7 @@ fn render_options(args: &[String]) -> Result<Option<sample::Options>> {
     let (mut png, mut brand_dir, mut size, mut state, mut at, mut typed) =
         (None, None, (1920, 1080), None, None, 12);
     let mut second = false;
+    let mut background = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = || {
@@ -115,6 +119,7 @@ fn render_options(args: &[String]) -> Result<Option<sample::Options>> {
             "--state" => state = Some(PathBuf::from(value()?)),
             "--at" => at = Some(value()?),
             "--second-screen" => second = true,
+            "--background" => background = Some(value()?),
             "--typed" => {
                 typed = value()?
                     .parse::<usize>()
@@ -142,6 +147,7 @@ fn render_options(args: &[String]) -> Result<Option<sample::Options>> {
         at,
         typed,
         second,
+        background,
     }))
 }
 
@@ -229,7 +235,8 @@ fn run(locked: bool) -> Result<()> {
         return Ok(());
     };
     let brand = Brand::load(&brand_dir)?;
-    let look = Look::load(brand)?;
+    let first = paint::random_index(brand.backgrounds.len());
+    let look = Look::load(brand, first)?;
     let screen = Screen::new(display).map_err(|e| e.context(NoMode))?;
     let (w, h) = screen.size();
     let layout = state

@@ -1,7 +1,8 @@
 //! The brand: what differs between LevitateOS and AcornOS on the login
 //! screen. Read from a folder (default `/usr/share/reclogin`) holding
-//! `brand.json`, the background image it names and, in `fonts/` beside it
-//! or in `../fonts/`, the font files it names.
+//! `brand.json`, the background pictures it lists (PNG; the greeter shows
+//! one of them, chosen at random each time it starts) and, in `fonts/`
+//! beside it or in `../fonts/`, the font files it names.
 //!
 //! `brand.json`:
 //!
@@ -12,7 +13,7 @@
 //!   "mark": { "view_box": [0, 0, 24, 24],
 //!             "paths": [ { "d": "M3 13…Z", "fill": true },
 //!                        { "d": "M4 20…", "stroke_width": 1.9 } ] },
-//!   "background": "background.png",
+//!   "backgrounds": ["one.png", "two.png", "three.png"],
 //!   "fonts": { "files": ["Newsreader.ttf", "…"],
 //!              "serif": "Newsreader", "serif_display": "Newsreader Display",
 //!              "sans": "Instrument Sans" }
@@ -36,8 +37,12 @@ pub struct Brand {
     pub name: String,
     pub palette: Palette,
     pub mark: Mark,
-    /// The background image's file name in the brand folder (PNG).
-    pub background: String,
+    /// The background pictures: plain file names (no folder, no `..`) of PNG
+    /// files in the brand folder, in `backgrounds/` of it. The greeter picks
+    /// one at random each time it starts; a name that is not plain, or a
+    /// picture that cannot be read, is passed over. May be empty: the plain
+    /// palette colour is the background then.
+    pub backgrounds: Vec<String>,
     pub fonts: Fonts,
     /// The folder this was read from.
     #[serde(skip)]
@@ -139,8 +144,17 @@ impl Brand {
         Ok(brand)
     }
 
-    pub fn background_path(&self) -> PathBuf {
-        self.dir.join(&self.background)
+    /// Where the listed background `name` is: `backgrounds/<name>` of the
+    /// brand folder. `None` for a name that is not a plain file name (empty,
+    /// a path, `.` or `..`), so nothing outside the folder is ever read.
+    pub fn background_path(&self, name: &str) -> Option<PathBuf> {
+        let mut parts = Path::new(name).components();
+        match (parts.next(), parts.next()) {
+            (Some(std::path::Component::Normal(_)), None) if !name.contains('/') => {
+                Some(self.dir.join("backgrounds").join(name))
+            }
+            _ => None,
+        }
     }
 
     /// Where a font file named in `fonts.files` is.

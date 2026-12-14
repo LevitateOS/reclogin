@@ -13,7 +13,9 @@ use tiny_skia::{
 };
 
 use crate::screens::Target;
+use crate::WHO;
 use icons::{Icon, Shape};
+use reclogin::log;
 use text::{Block, Style, Text};
 
 /// The design's size; everything is laid out in these units.
@@ -23,7 +25,9 @@ pub const DESIGN_H: f32 = 1080.0;
 /// The brand, loaded: palette, mark, background art and fonts.
 pub struct Look {
     pub brand: Brand,
-    art: Pixmap,
+    /// The one background picture of this run; `None`: the plain palette
+    /// colour (no picture listed, or none could be read).
+    art: Option<Pixmap>,
     mark: Vec<(Path, Option<f32>, FillRule)>,
     pub text: Text,
     /// The background at the last size drawn.
@@ -31,12 +35,13 @@ pub struct Look {
 }
 
 impl Look {
-    pub fn load(brand: Brand) -> Result<Look> {
-        let art_path = brand.background_path();
-        let bytes =
-            std::fs::read(&art_path).with_context(|| format!("reading {}", art_path.display()))?;
-        let art = Pixmap::decode_png(&bytes)
-            .with_context(|| format!("decoding {} (PNG)", art_path.display()))?;
+    /// `first` is the index in `brand.backgrounds` tried first (see
+    /// [`random_index`]); an unreadable picture passes on to the next one,
+    /// and when none can be read the background is the palette colour. The
+    /// picture is chosen here, once, so every screen and every redraw of
+    /// this run shows the same one.
+    pub fn load(brand: Brand, first: usize) -> Result<Look> {
+        let art = load_art(&brand, first);
         let mut mark = Vec::new();
         for (i, path) in brand.mark.paths.iter().enumerate() {
             let parsed = svgpath::parse(&path.d)
@@ -73,7 +78,12 @@ impl Look {
             .as_ref()
             .is_some_and(|b| b.width() == w && b.height() == h);
         if !cached {
-            self.background = Some(cover(&self.art, w, h, self.brand.palette.surface_sunken));
+            self.background = Some(cover(
+                self.art.as_ref(),
+                w,
+                h,
+                self.brand.palette.surface_sunken,
+            ));
         }
         if let Some(background) = &self.background {
             target.data_mut().copy_from_slice(background.data());
@@ -92,10 +102,65 @@ impl Look {
     }
 }
 
-/// The art scaled to cover `w`×`h` (cut, never stretched), over `fill`.
-fn cover(art: &Pixmap, w: u32, h: u32, fill: Rgb) -> Pixmap {
+/// An index below `len` (0 when `len` is 0) from the kernel's random
+/// source (`getrandom`, which the greeter's lock-down leaves open); the
+/// clock and the process id stand in if the call fails, since the choice of
+/// a picture needs no secrecy.
+pub fn random_index(len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let mut bytes = [0u8; 8];
+    let got = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
+    let value = if got == bytes.len() as isize {
+        u64::from_le_bytes(bytes)
+    } else {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        nanos ^ (u64::from(std::process::id()) << 32)
+    };
+    (value % len as u64) as usize
+}
+
+/// The picture to show: the listed one at `first`, else the next ones in
+/// order (wrapping round), else none.
+fn load_art(brand: &Brand, first: usize) -> Option<Pixmap> {
+    let count = brand.backgrounds.len();
+    for step in 0..count {
+        let name = &brand.backgrounds[(first + step) % count];
+        let Some(path) = brand.background_path(name) else {
+            log(
+                WHO,
+                format_args!("background {name:?} is not a plain file name, passed over"),
+            );
+            continue;
+        };
+        let result = std::fs::read(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| Pixmap::decode_png(&bytes).map_err(anyhow::Error::from));
+        match result {
+            Ok(art) => {
+                log(WHO, format_args!("background {name}"));
+                return Some(art);
+            }
+            Err(e) => log(
+                WHO,
+                format_args!("background {} unusable, passed over: {e:#}", path.display()),
+            ),
+        }
+    }
+    None
+}
+
+/// The art scaled to cover `w`×`h` (cut, never stretched), over `fill`; just
+/// `fill` without art.
+fn cover(art: Option<&Pixmap>, w: u32, h: u32, fill: Rgb) -> Pixmap {
     let mut out = Pixmap::new(w.max(1), h.max(1)).expect("pixmap size");
     out.fill(tiny_skia::Color::from_rgba8(fill.0, fill.1, fill.2, 255));
+    let Some(art) = art else {
+        return out;
+    };
     let scale = (w as f32 / art.width() as f32).max(h as f32 / art.height() as f32);
     let dx = (w as f32 - art.width() as f32 * scale) / 2.0;
     let dy = (h as f32 - art.height() as f32 * scale) / 2.0;

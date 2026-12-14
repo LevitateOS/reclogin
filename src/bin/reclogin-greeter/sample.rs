@@ -84,6 +84,9 @@ pub struct Options {
     pub typed: usize,
     /// Draw the picture of the screens that do not show the login.
     pub second: bool,
+    /// The background to show, by its name in `brand.json`'s `backgrounds`;
+    /// the first one when not given (a render must be reproducible).
+    pub background: Option<String>,
 }
 
 /// A state with no OS in it, for when no `--state` file is given.
@@ -158,7 +161,20 @@ fn read_state(path: &Path) -> Result<(State, Option<Sample>)> {
 
 pub fn render(options: &Options) -> Result<()> {
     let brand = Brand::load(&options.brand_dir)?;
-    let mut look = Look::load(brand)?;
+    let first = match &options.background {
+        None => 0,
+        Some(name) => brand
+            .backgrounds
+            .iter()
+            .position(|listed| listed == name)
+            .with_context(|| {
+                format!(
+                    "--background {name}: brand.json lists {}",
+                    brand.backgrounds.join(", ")
+                )
+            })?,
+    };
+    let mut look = Look::load(brand, first)?;
     let (mut state, sample) = match &options.state {
         Some(path) => read_state(path)?,
         None => (sample_state(), None),

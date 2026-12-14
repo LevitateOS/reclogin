@@ -37,7 +37,7 @@ storage that is overwritten after use (see "Secrets on the way").
 | `/etc/vconsole.conf` | reclogind | `XKBLAYOUT`, `XKBVARIANT`, `XKBMODEL`, `XKBOPTIONS`, only when `xorg.conf.d` gave no layout (systemd's place, so LevitateOS). `KEYMAP=` (and OpenRC's `/etc/conf.d/loadkeys`) is a console keymap, not an XKB layout, and is not read. |
 | `/var/lib/reclogin/last.json` | reclogind (reads and writes) | The last user and each user's last session. Root's: folder 0700, file 0600, replaced atomically; missing or damaged is the same as empty. |
 | `/etc/locale.conf` | reclogind | `LC_TIME` or `LANG`, for a 12- or 24-hour clock. |
-| `/usr/share/reclogin/` | greeter | The brand folder: `brand.json`, the background PNG it names, and the fonts in `fonts/` (or `../fonts/`). |
+| `/usr/share/reclogin/` | greeter | The brand folder: `brand.json`, the background PNGs it lists (`backgrounds/`), and the fonts in `fonts/` (or `../fonts/`). |
 | `/etc/localtime` | greeter | The time zone of the clock. |
 | `/dev/input/` (listing only), `/sys`, `/run/udev/data` | greeter | libinput's device list and properties. |
 
@@ -46,9 +46,18 @@ storage that is overwritten after use (see "Secrets on the way").
 - `assets/levitateos/`, `assets/acornos/`: `brand.json` (name, the palette
   from each OS's `[look.dark]` in `distro/variants/<id>/distro.toml` plus
   `accent_ink`, `action` and `on_action`, the mark as SVG path data, the
-  font families) and `background.png` (the website's frame art,
-  `docs/website/public/art/levitate-frame.webp` and
-  `docs/website/public/art/acorn/frame-hero.webp`, converted to PNG).
+  font families, and `backgrounds`: the plain file names of the pictures) and
+  `backgrounds/`, three photographs per OS (2560x1440 PNG, about 2 MB each,
+  made for the login screen; prompts, model and what was darkened for the
+  text are in `docs/reclogin-design/backgrounds.md` of the LevitateOS
+  repository). The greeter picks one at random each time it starts, so every
+  return to the login page shows a new one; the same one is on every screen
+  of that run (the second screens too) and on every redraw. A name that is
+  not a plain file name (a path, `..`) or a picture that cannot be read is
+  passed over, the next listed one is tried, and with none left the
+  background is the palette's `surface_sunken` colour: the login never waits
+  for a picture. `--render-png` takes `--background NAME` (one of the listed
+  names; the first when not given) so renders stay reproducible.
 - `assets/fonts/`: Newsreader and Instrument Sans from the google/fonts
   repository (`ofl/newsreader`, `ofl/instrumentsans`), with their licences
   (`OFL-*.txt`, SIL Open Font License 1.1, no reserved font name). Only
@@ -851,7 +860,7 @@ each on a pipeline of its own. The primary is the first connected built-in
 panel (eDP, LVDS, DSI), else the first connected screen in the kernel's
 order; it shows the login and holds the pointer (the pointer is clamped to
 its size and the hardware cursor is set on its pipeline only). Every other
-screen shows the background art with the mark, the OS name and "Log in on the
+screen shows the run's background picture with the mark, the OS name and "Log in on the
 other screen.", drawn once for a screen and redrawn only when the brand's
 name or that screen's size differs from what it shows. Each screen is
 scaled by itself from the 1920x1080 design. **A plugged or removed screen is
@@ -984,7 +993,7 @@ out the tree with every file's mode in one list (`installed_files` in
 `distro/builder/os-recipes/reclogin.rhai`): the programs in `/usr/bin`,
 `/etc/pam.d/reclogin`, `reclogin-guest` and `reclogin-autologin`, `/etc/reclogin.conf`,
 `/usr/lib/sysusers.d/reclogin.conf`, the brand folder `/usr/share/reclogin`
-(`brand.json`, `background.png`, `fonts/` with the `OFL-*.txt` licences,
+(`brand.json`, `backgrounds/` with the pictures it lists, `fonts/` with the `OFL-*.txt` licences,
 `guest-home/`), the guest's files where "Files under dist/ for the guest"
 says, and the systemd unit with its `display-manager.service` link or the
 OpenRC service with its wrapper. The PAM files (`dist/pam/`) are described under "Logging

@@ -7,7 +7,7 @@
 //! - [`protocol`][]: the messages between the two programs;
 //! - [`wire`][]: how a message and its file handles cross the socket;
 //! - [`config`][]: `/etc/reclogin.conf`;
-//! - [`brand`][]: the OS's name, palette, mark, background and fonts.
+//! - [`brand`][]: the OS's name, palette, mark, background pictures and fonts.
 //!
 //! The design is in `docs/reclogin-technical.md` of the LevitateOS
 //! repository.
