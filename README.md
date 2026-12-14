@@ -608,9 +608,12 @@ of it is swept.
    it (`su`, `sudo`, `doas`, `crontab`, `at`, `fusermount`, `pkexec` do not
    work; an X server that needs root because not every graphics card has a
    kernel mode-setting driver does not start). On LevitateOS the guest's
-   `systemd --user` gets the same through
-   `dist/guest/user@60600.service.d/50-reclogin-guest.conf`. The guest is
-   never written to `last.json`.
+   `systemd --user`, which runs most of Plasma and every D-Bus service
+   outside the session's scope, gets the same, and the same process limit
+   (`nproc` 2048), through
+   `dist/guest/user@60600.service.d/50-reclogin-guest.conf`. polkit takes
+   the guest's session on the seat for those processes, so its answers are
+   the same too. The guest is never written to `last.json`.
 8. **Logout.** When the desktop has ended the worker closes the PAM session
    (and `pam_end`), says `ended`, runs the cleanup again (which ends every
    process of the guest and unmounts the home), and only then exits;
