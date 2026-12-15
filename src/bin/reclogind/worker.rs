@@ -426,9 +426,23 @@ fn channel() -> Result<Channel> {
     Ok(Channel::from_fd(unsafe { OwnedFd::from_raw_fd(SOCKET_FD) }))
 }
 
+/// In a child a PAM module forks: take signals again. A program the module
+/// starts (kwallet's `ksecretd`) keeps the mask, and one that blocks `SIGTERM`
+/// holds the shutdown until systemd kills it.
+extern "C" fn take_signals() {
+    unsafe {
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+    }
+}
+
 /// Block the signals the worker waits for and read them from a descriptor.
 fn signals() -> Result<OwnedFd> {
     unsafe {
+        if libc::pthread_atfork(None, None, Some(take_signals)) != 0 {
+            bail!("the handler for forked children cannot be set");
+        }
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
         for signal in [libc::SIGCHLD, libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
