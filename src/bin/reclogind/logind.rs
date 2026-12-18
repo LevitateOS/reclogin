@@ -176,6 +176,9 @@ impl View {
 pub enum ToHelper {
     /// Read everything again and report it.
     Refresh,
+    /// Pause periodic polling while the greeter is away (a session launched
+    /// by `reclogind` owns the display and reports are unused).
+    Paused { on: bool },
     /// `ActivateSession(id)`. Answered with `done { request }`.
     Activate { request: u64, id: String },
     /// `Suspend`, `Reboot` or `PowerOff`, not interactive.
@@ -190,6 +193,7 @@ impl Framed for ToHelper {
     fn kind(&self) -> &'static str {
         match self {
             ToHelper::Refresh => "refresh",
+            ToHelper::Paused { .. } => "paused",
             ToHelper::Activate { .. } => "activate",
             ToHelper::Power { .. } => "power",
         }
@@ -283,6 +287,8 @@ pub struct Service {
     /// A restart or shut down went through, at this moment: nothing more
     /// is asked until it happens or [`GOING_DOWN_WITHIN`] has passed.
     going_down: Option<(PowerAction, Instant)>,
+    /// Periodic helper reads are paused while the greeter is away.
+    paused: bool,
 }
 
 impl Service {
@@ -299,6 +305,7 @@ impl Service {
             foreground: None,
             returning: None,
             going_down: None,
+            paused: false,
         }
     }
 
@@ -332,6 +339,9 @@ impl Service {
                     channel,
                     since: Instant::now(),
                 });
+                if self.paused {
+                    self.send(&ToHelper::Paused { on: true });
+                }
             }
             Err(e) => {
                 log(WHO, format_args!("starting the login-service helper: {e}"));
@@ -412,6 +422,15 @@ impl Service {
     /// Ask for a fresh report.
     pub fn refresh(&mut self) {
         self.send(&ToHelper::Refresh);
+    }
+
+    /// Pause or resume periodic polling in the helper.
+    pub fn set_paused(&mut self, on: bool) {
+        if self.paused == on {
+            return;
+        }
+        self.paused = on;
+        self.send(&ToHelper::Paused { on });
     }
 
     fn receive(&mut self) -> Received {

@@ -287,12 +287,19 @@ impl Greeter {
                 self.draw()?;
             }
 
-            let now = Instant::now();
-            let mut due = next_minute().min(self.watch_due());
-            if let Some(repeat) = self.input.repeat_due() {
-                due = due.min(repeat);
-            }
-            let timeout = due.saturating_duration_since(now).as_millis().min(60_000) as i32;
+            let timeout = if self.paused {
+                -1
+            } else {
+                let now = Instant::now();
+                let mut due = next_minute();
+                if let Some(watch) = self.watch_due() {
+                    due = due.min(watch);
+                }
+                if let Some(repeat) = self.input.repeat_due() {
+                    due = due.min(repeat);
+                }
+                due.saturating_duration_since(now).as_millis().min(60_000) as i32
+            };
             let link_fd = self.link.borrow().fd();
             let mut fds = vec![
                 libc::pollfd {
@@ -313,8 +320,7 @@ impl Greeter {
                     revents: 0,
                 });
             }
-            let n =
-                unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout.max(0)) };
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
             if n < 0 {
                 let error = std::io::Error::last_os_error();
                 if error.kind() == std::io::ErrorKind::Interrupted {

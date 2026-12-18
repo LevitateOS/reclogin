@@ -52,10 +52,12 @@ impl Watch {
         self.asleep = false;
     }
 
-    /// The display is back: a fresh idle period.
+    /// The display is back: a fresh idle period and connector rescan timer.
     pub fn resumed(&mut self) {
+        let now = Instant::now();
         self.asleep = false;
-        self.last_input = Instant::now();
+        self.last_input = now;
+        self.rescan_at = now + RESCAN_EVERY;
     }
 }
 
@@ -72,6 +74,7 @@ impl Greeter {
         self.watch.last_input = Instant::now();
         if self.watch.asleep {
             self.watch.asleep = false;
+            self.watch.rescan_at = self.watch.last_input + RESCAN_EVERY;
             self.screen.set_power(true);
             self.input.cancel_repeat();
             self.dirty = true;
@@ -180,17 +183,25 @@ impl Greeter {
         self.screen.reshow_others();
     }
 
-    /// When something here needs the loop to wake up.
-    pub(crate) fn watch_due(&self) -> Instant {
+    /// When something here needs the loop to wake up. `None` while paused,
+    /// or while the screens are asleep with nothing typed to clear.
+    pub(crate) fn watch_due(&self) -> Option<Instant> {
+        if self.paused {
+            return None;
+        }
+        if self.watch.asleep {
+            return self
+                .typed_something()
+                .then_some(self.watch.last_input + CLEAR_AFTER);
+        }
         let mut due = self.watch.rescan_at;
-        let idle = self.state.idle_seconds.filter(|n| *n > 0);
-        if let (Some(n), false) = (idle, self.watch.asleep) {
+        if let Some(n) = self.state.idle_seconds.filter(|n| *n > 0) {
             due = due.min(self.watch.last_input + Duration::from_secs(n));
         }
         if self.typed_something() {
             due = due.min(self.watch.last_input + CLEAR_AFTER);
         }
-        due
+        Some(due)
     }
 
     fn typed_something(&self) -> bool {
@@ -231,7 +242,7 @@ impl Greeter {
             ));
             self.dirty = true;
         }
-        if now >= self.watch.rescan_at {
+        if !self.watch.asleep && now >= self.watch.rescan_at {
             self.watch.rescan_at = now + RESCAN_EVERY;
             self.rescan();
         }

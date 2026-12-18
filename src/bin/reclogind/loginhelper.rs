@@ -247,10 +247,11 @@ fn serve(channel: &Channel) -> io::Result<()> {
     let mut settle: Option<Instant> = None;
     // The first report is always sent, and `refresh` forces another.
     let mut force = true;
+    let mut paused = false;
 
     loop {
         let now = Instant::now();
-        if link.bus.is_none() && now >= link.next_connect && !link.old_thread_runs() {
+        if !paused && link.bus.is_none() && now >= link.next_connect && !link.old_thread_runs() {
             match connect() {
                 Ok(connection) => {
                     log(WHO, "connected to the system bus");
@@ -271,8 +272,8 @@ fn serve(channel: &Channel) -> io::Result<()> {
         }
 
         // Never more than a few reads a second, and none during a pause
-        // after the service failed.
-        let wanted = force || settle.is_some_and(|t| now >= t) || now >= next_read;
+        // after the service failed or while the greeter is away.
+        let wanted = !paused && (force || settle.is_some_and(|t| now >= t) || now >= next_read);
         let mut not_before = last_read.map_or(now, |t| t + READ_GAP);
         if let Some(t) = link.retry_at {
             not_before = not_before.max(t);
@@ -305,20 +306,27 @@ fn serve(channel: &Channel) -> io::Result<()> {
         }
 
         // Wait for a request, a signal, or the next due time.
-        let mut due = next_read;
-        if let Some(t) = settle {
-            due = due.min(t);
-        }
-        if link.bus.is_none() {
-            due = due.min(link.next_connect.max(now));
-        }
-        if link.closing.is_some() {
-            due = due.min(now + THREAD_CHECK);
-        }
-        let timeout = due
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .min(5_000) as libc::c_int;
+        let timeout = if paused {
+            if link.closing.is_some() {
+                THREAD_CHECK.as_millis() as libc::c_int
+            } else {
+                -1
+            }
+        } else {
+            let mut due = next_read;
+            if let Some(t) = settle {
+                due = due.min(t);
+            }
+            if link.bus.is_none() {
+                due = due.min(link.next_connect.max(now));
+            }
+            if link.closing.is_some() {
+                due = due.min(now + THREAD_CHECK);
+            }
+            due.saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, 5_000) as libc::c_int
+        };
         let mut fds = [
             libc::pollfd {
                 fd: channel.as_raw_fd(),
@@ -331,7 +339,7 @@ fn serve(channel: &Channel) -> io::Result<()> {
                 revents: 0,
             },
         ];
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout.max(1)) };
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
         if n < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
@@ -343,14 +351,31 @@ fn serve(channel: &Channel) -> io::Result<()> {
             use std::io::Read;
             let mut sink = [0u8; 64];
             while matches!(wake_rx.read(&mut sink), Ok(n) if n > 0) {}
-            settle.get_or_insert(Instant::now() + SETTLE);
+            if !paused {
+                settle.get_or_insert(Instant::now() + SETTLE);
+            }
         }
         if fds[0].revents != 0 {
             match channel.recv::<ToHelper>() {
                 // reclogind closed its end: nothing left to do.
                 Ok(None) => return Ok(()),
                 Ok(Some((request, _))) => match request {
-                    ToHelper::Refresh => force = true,
+                    ToHelper::Refresh => {
+                        if !paused {
+                            force = true;
+                        }
+                    }
+                    ToHelper::Paused { on } => {
+                        if paused && !on {
+                            force = true;
+                            next_read = Instant::now();
+                        }
+                        paused = on;
+                        if paused {
+                            settle = None;
+                            force = false;
+                        }
+                    }
                     ToHelper::Activate { request, id } => {
                         let answer = act(&mut link, |c| activate(c, &id));
                         channel.send(&done(request, answer), &[])?;

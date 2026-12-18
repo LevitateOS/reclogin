@@ -30,8 +30,9 @@ pub struct Look {
     art: Option<Pixmap>,
     mark: Vec<(Path, Option<f32>, FillRule)>,
     pub text: Text,
-    /// The background at the last size drawn.
-    background: Option<Pixmap>,
+    /// The background cached at up to four recent screen sizes (avoids
+    /// re-scaling on every frame when multiple monitors differ in size).
+    backgrounds: Vec<Pixmap>,
 }
 
 impl Look {
@@ -64,7 +65,7 @@ impl Look {
             art,
             mark,
             text,
-            background: None,
+            backgrounds: Vec::new(),
         })
     }
 
@@ -73,21 +74,28 @@ impl Look {
     /// whole and centred.
     pub fn begin<'a>(&'a mut self, target: &'a mut Pixmap) -> Painter<'a> {
         let (w, h) = (target.width(), target.height());
-        let cached = self
-            .background
-            .as_ref()
-            .is_some_and(|b| b.width() == w && b.height() == h);
-        if !cached {
-            self.background = Some(cover(
-                self.art.as_ref(),
-                w,
-                h,
-                self.brand.palette.surface_sunken,
-            ));
-        }
-        if let Some(background) = &self.background {
-            target.data_mut().copy_from_slice(background.data());
-        }
+        let pos = self
+            .backgrounds
+            .iter()
+            .position(|b| b.width() == w && b.height() == h);
+        let index = match pos {
+            Some(i) => i,
+            None => {
+                if self.backgrounds.len() >= 4 {
+                    self.backgrounds.remove(0);
+                }
+                self.backgrounds.push(cover(
+                    self.art.as_ref(),
+                    w,
+                    h,
+                    self.brand.palette.surface_sunken,
+                ));
+                self.backgrounds.len() - 1
+            }
+        };
+        target
+            .data_mut()
+            .copy_from_slice(self.backgrounds[index].data());
         let scale = (w as f32 / DESIGN_W).min(h as f32 / DESIGN_H);
         let ox = (w as f32 - DESIGN_W * scale) / 2.0;
         let oy = (h as f32 - DESIGN_H * scale) / 2.0;
@@ -165,7 +173,7 @@ fn cover(art: Option<&Pixmap>, w: u32, h: u32, fill: Rgb) -> Pixmap {
     let dx = (w as f32 - art.width() as f32 * scale) / 2.0;
     let dy = (h as f32 - art.height() as f32 * scale) / 2.0;
     let paint = PixmapPaint {
-        quality: FilterQuality::Bicubic,
+        quality: FilterQuality::Bilinear,
         ..Default::default()
     };
     out.draw_pixmap(

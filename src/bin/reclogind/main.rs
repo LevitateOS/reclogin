@@ -356,6 +356,13 @@ impl Daemon {
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                libc::pollfd {
+                    // Running desktop leader's pidfd: wakes immediately on
+                    // desktop exit without periodic polling (`login.rs`).
+                    fd: self.login.desktop_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
             ];
             let timeout = self.poll_timeout();
             let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };

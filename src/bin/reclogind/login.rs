@@ -228,6 +228,27 @@ impl Group {
             } == 0
     }
 
+    /// Whether the leader has exited (including as an unreaped zombie): a
+    /// process descriptor becomes readable on `poll` as soon as the process
+    /// exits, whereas `pidfd_send_signal(..., 0)` still succeeds on a zombie.
+    fn leader_exited(&self) -> bool {
+        let Some(fd) = &self.leader else {
+            return !process_exists(self.pgid);
+        };
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let n = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if n > 0
+            && pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+        {
+            return true;
+        }
+        !self.leader_alive()
+    }
+
     /// Signal the whole group, only while its leader lives: then its number
     /// cannot belong to anyone else.
     fn signal(&self, signal: libc::c_int) {
@@ -286,12 +307,29 @@ impl Login {
             })
     }
 
-    /// While a session runs: how soon its desktop is looked at again, so
-    /// that a worker that hangs after it ended is noticed.
+    /// The running desktop leader's process descriptor for `poll`, or -1
+    /// when none is watched (no running session, no pidfd, or already
+    /// closing). Polling it avoids periodic wake-ups during an active session.
+    pub fn desktop_fd(&self) -> RawFd {
+        self.worker
+            .as_ref()
+            .filter(|w| w.phase == Phase::Running && w.closing_since.is_none())
+            .and_then(|w| w.desktop.as_ref())
+            .and_then(|g| g.leader.as_ref())
+            .map_or(-1, |fd| fd.as_raw_fd())
+    }
+
+    /// While a session runs without a pollable desktop `pidfd`: fallback
+    /// poll interval so a worker that hangs after its desktop ended is
+    /// still noticed.
     pub fn wait_ms(&self) -> Option<libc::c_int> {
         self.worker
             .as_ref()
-            .is_some_and(|w| w.phase == Phase::Running)
+            .is_some_and(|w| {
+                w.phase == Phase::Running
+                    && w.closing_since.is_none()
+                    && w.desktop.as_ref().is_none_or(|g| g.leader.is_none())
+            })
             .then_some(DESKTOP_LOOK_MS)
     }
 
@@ -359,12 +397,9 @@ impl Worker {
     }
 
     /// Whether its desktop has ended: through the process descriptor when
-    /// there is one, else by number (only to decide when to wait less).
+    /// there is one (detecting unreaped zombies too), else by number.
     fn desktop_ended(&self) -> bool {
-        self.desktop.as_ref().is_some_and(|g| match g.leader {
-            Some(_) => !g.leader_alive(),
-            None => !process_exists(g.pgid),
-        })
+        self.desktop.as_ref().is_some_and(Group::leader_exited)
     }
 }
 
@@ -891,6 +926,7 @@ impl Daemon {
     /// before anything is sent, so that one dying right then is not counted.
     fn let_greeter_go(&mut self) {
         self.login.greeter_away = true;
+        self.logind.set_paused(true);
         self.supervisor.stopping(self.greeter.child.id());
         let _ = self.send(&ToGreeter::AuthResult {
             ok: true,
@@ -994,9 +1030,9 @@ impl Daemon {
         self.login.greeter_away = false;
         self.login.chosen = None;
         let ended = self.login.ended_console.take();
-        // The session that just ended must not be marked on the new screen:
-        // the login service is asked again (the answer reaches the greeter
-        // as a new state).
+        // Resume the login-service helper and ask for a fresh view so the
+        // session that just ended is not marked on the new screen.
+        self.logind.set_paused(false);
         self.logind.refresh();
         let mut shown_now =
             matches!(vt_state(), Ok(s) if u32::from(s.v_active) == self.console.number);

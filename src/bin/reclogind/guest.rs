@@ -106,11 +106,17 @@ const SWEEP_UID: libc::uid_t = 60601;
 const SERVICE: &str = "reclogin-guest";
 
 const RUN_DIR: &str = "/run/reclogin";
+const STATE_DIR: &str = "/var/lib/reclogin";
 const LOCK_PATH: &str = "/run/reclogin/guest.lock";
 const FAILED_MARK: &str = "/run/reclogin/guest-cleanup-failed";
 /// Written when the search for set-id files of the guest finished clean
 /// this boot (`/run` is empty at every boot).
 const SETID_CHECKED_MARK: &str = "/run/reclogin/guest-setid-checked";
+/// Persistent mark written + fsynced before any guest session starts and
+/// cleared once a clean logout or set-id sweep completes. When absent at
+/// boot, no guest session was interrupted and the full-disk set-id crawl
+/// is skipped.
+const SETID_DIRTY_MARK: &str = "/var/lib/reclogin/guest-setid-dirty";
 
 /// The hidden switch of the cleanup child, `reclogind --guest-cleanup`,
 /// which gets the guest lock as descriptor [`LOCK_FD`]; with
@@ -550,6 +556,38 @@ fn setid_checked() -> bool {
     fs::symlink_metadata(SETID_CHECKED_MARK).is_ok()
 }
 
+fn setid_dirty() -> bool {
+    fs::symlink_metadata(SETID_DIRTY_MARK).is_ok()
+}
+
+fn mark_setid_dirty() -> io::Result<()> {
+    fs::create_dir_all(STATE_DIR)?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(SETID_DIRTY_MARK)?;
+    file.sync_all()?;
+    if let Ok(dir) = File::open(STATE_DIR) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+fn clear_setid_dirty() {
+    match fs::remove_file(SETID_DIRTY_MARK) {
+        Ok(()) => {
+            if let Ok(dir) = File::open(STATE_DIR) {
+                let _ = dir.sync_all();
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => log(WHO, format_args!("removing {SETID_DIRTY_MARK}: {e}")),
+    }
+}
+
 /// "End the guest session" (design point 5, "Screen locking"): the running
 /// guest session's worker is asked to end it (`SIGTERM`, which ends the
 /// desktop, closes PAM and runs the logout cleanup). For the return screen's
@@ -798,16 +836,30 @@ fn cleanup_locked(_held: &Lock, steps: Steps) -> Outcome {
                     format_args!("set-id bits taken from {stripped} files of uid {UID}"),
                 );
             }
+            clear_setid_dirty();
             set_mark(SETID_CHECKED_MARK, true);
         }
         Some(Err(why)) => left.push(why),
-        None => {}
+        None => {
+            // No full-disk walk was requested: if the dirty marker is absent
+            // (no interrupted guest session since last clean state), mark the
+            // boot check done immediately.
+            if !setid_dirty() {
+                set_mark(SETID_CHECKED_MARK, true);
+            }
+        }
     }
     let failed = !left.is_empty();
     set_mark(FAILED_MARK, failed);
     if failed {
         Outcome::Failed(left.join("; "))
     } else {
+        // After a clean logout cleanup (`nosetid` seccomp prevented the guest
+        // from creating any set-id file), clear the dirty marker so the next
+        // boot does not pay a full-disk crawl unless a session crashed.
+        if steps.login_service && setid_checked() && setid_dirty() {
+            clear_setid_dirty();
+        }
         Outcome::Clean
     }
 }
@@ -1008,7 +1060,7 @@ impl Daemon {
         let fd = lock.0.as_raw_fd();
         let mut command = Command::new("/proc/self/exe");
         command.arg(CLEANUP_SWITCH);
-        if !setid_checked() {
+        if !setid_checked() && setid_dirty() {
             command.arg(SETID_WALK_ARG);
         }
         command
@@ -2579,7 +2631,13 @@ pub fn worker_login(
         // login, not only at the next start. The home made above goes with
         // the cleanup below.
         Ok(()) if !rules_first_logged(rules_check) => fail(UNAVAILABLE).map_err(Into::into),
-        Ok(()) => log_in(channel, signals, &account, &plan, console),
+        Ok(()) => match mark_setid_dirty() {
+            Ok(()) => log_in(channel, signals, &account, &plan, console),
+            Err(e) => {
+                log(WHO, format_args!("marking {SETID_DIRTY_MARK}: {e}"));
+                fail(NOT_STARTED).map_err(Into::into)
+            }
+        },
     };
 
     // The logout (design point 6): PAM is closed (`session::run`, and
