@@ -32,6 +32,8 @@ pub struct Watch {
     touch_down: bool,
     rescan_at: Instant,
     rescan_failed: bool,
+    /// When /dev/input is looked at again for new devices.
+    inputs_at: Instant,
 }
 
 impl Watch {
@@ -44,6 +46,7 @@ impl Watch {
             touch_down: false,
             rescan_at: now + RESCAN_EVERY,
             rescan_failed: false,
+            inputs_at: now + RESCAN_EVERY,
         }
     }
 
@@ -58,6 +61,7 @@ impl Watch {
         self.asleep = false;
         self.last_input = now;
         self.rescan_at = now + RESCAN_EVERY;
+        self.inputs_at = now;
     }
 }
 
@@ -183,18 +187,19 @@ impl Greeter {
         self.screen.reshow_others();
     }
 
-    /// When something here needs the loop to wake up. `None` while paused,
-    /// or while the screens are asleep with nothing typed to clear.
+    /// When something here needs the loop to wake up. `None` while paused.
     pub(crate) fn watch_due(&self) -> Option<Instant> {
         if self.paused {
             return None;
         }
         if self.watch.asleep {
-            return self
-                .typed_something()
-                .then_some(self.watch.last_input + CLEAR_AFTER);
+            let inputs = self.watch.inputs_at;
+            return Some(match self.typed_something() {
+                true => inputs.min(self.watch.last_input + CLEAR_AFTER),
+                false => inputs,
+            });
         }
-        let mut due = self.watch.rescan_at;
+        let mut due = self.watch.rescan_at.min(self.watch.inputs_at);
         if let Some(n) = self.state.idle_seconds.filter(|n| *n > 0) {
             due = due.min(self.watch.last_input + Duration::from_secs(n));
         }
@@ -245,6 +250,10 @@ impl Greeter {
         if !self.watch.asleep && now >= self.watch.rescan_at {
             self.watch.rescan_at = now + RESCAN_EVERY;
             self.rescan();
+        }
+        if now >= self.watch.inputs_at {
+            self.watch.inputs_at = now + RESCAN_EVERY;
+            self.input.add_new();
         }
     }
 

@@ -8,6 +8,7 @@
 //! are not switched.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::rc::Rc;
@@ -17,7 +18,7 @@ use anyhow::{Context, Result};
 use input::event::keyboard::{KeyState, KeyboardEventTrait};
 use input::event::pointer::{ButtonState, PointerEvent};
 use input::event::touch::{TouchEvent, TouchEventPosition, TouchEventSlot};
-use input::event::{Event, KeyboardEvent};
+use input::event::{DeviceEvent, Event, EventTrait, KeyboardEvent};
 use input::{Libinput, LibinputInterface};
 use reclogin::log;
 use reclogin::protocol::Layout;
@@ -196,6 +197,22 @@ pub struct Input {
     /// Counts layout changes, so the on-screen keyboard knows when to read
     /// the keymap again.
     layout_serial: u32,
+    /// The nodes in /dev/input already tried, in use or not: the others are
+    /// new, such as a Bluetooth keyboard that connected after the start.
+    known: HashSet<String>,
+}
+
+/// The event nodes in /dev/input, sorted.
+fn event_nodes() -> Result<Vec<String>> {
+    let mut paths: Vec<String> = std::fs::read_dir("/dev/input")
+        .context("listing /dev/input")?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.starts_with("event"))
+        .map(|name| format!("/dev/input/{name}"))
+        .collect();
+    paths.sort();
+    Ok(paths)
 }
 
 impl Input {
@@ -206,14 +223,7 @@ impl Input {
     ) -> Result<Input> {
         let keyboard = Keyboard::new(layout)?;
         let mut libinput = Libinput::new_from_path(Opener(link));
-        let mut paths: Vec<String> = std::fs::read_dir("/dev/input")
-            .context("listing /dev/input")?
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|name| name.starts_with("event"))
-            .map(|name| format!("/dev/input/{name}"))
-            .collect();
-        paths.sort();
+        let paths = event_nodes()?;
         let mut added = 0;
         for path in &paths {
             if libinput.path_add_device(path).is_some() {
@@ -233,7 +243,32 @@ impl Input {
             repeat: None,
             touch: None,
             layout_serial: 0,
+            known: paths.into_iter().collect(),
         })
+    }
+
+    /// Take the input devices that came since the last look: a Bluetooth
+    /// keyboard connects seconds after the greeter started, a USB one may be
+    /// plugged in at any time. A node that went is forgotten, so that one that
+    /// comes back under its name is taken again.
+    pub fn add_new(&mut self) {
+        let Ok(paths) = event_nodes() else {
+            return;
+        };
+        self.known.retain(|known| paths.contains(known));
+        let mut added = 0;
+        for path in paths {
+            if self.known.contains(&path) {
+                continue;
+            }
+            if self.libinput.path_add_device(&path).is_some() {
+                added += 1;
+            }
+            self.known.insert(path);
+        }
+        if added > 0 {
+            log(WHO, format_args!("{added} more input devices in use"));
+        }
     }
 
     /// The primary screen changed size: the pointer stays inside it, and
@@ -307,6 +342,10 @@ impl Input {
         let events: Vec<Event> = self.libinput.by_ref().collect();
         for event in events {
             match event {
+                Event::Device(DeviceEvent::Removed(removed)) => {
+                    let node = format!("/dev/input/{}", removed.device().sysname());
+                    self.known.remove(&node);
+                }
                 Event::Keyboard(KeyboardEvent::Key(key)) => {
                     let code = key.key();
                     let pressed = key.key_state() == KeyState::Pressed;
