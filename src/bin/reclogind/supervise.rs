@@ -244,6 +244,23 @@ impl Daemon {
         if let Some(reason) = self.supervisor.record(&what) {
             self.give_up(&reason);
         }
+        // The device itself went (the graphics driver took over from the
+        // firmware's framebuffer): a new greeter on it would fail the same way.
+        if self.shown && self.display.gone() {
+            match Display::open_waiting() {
+                Ok(display) => {
+                    log(
+                        WHO,
+                        format_args!("{} is gone; now on {}", self.display.path, display.path),
+                    );
+                    self.display = display;
+                    if let Err(e) = self.display.take() {
+                        log(WHO, format_args!("taking {}: {e}", self.display.path));
+                    }
+                }
+                Err(e) => log(WHO, format_args!("{} is gone: {e:#}", self.display.path)),
+            }
+        }
         match self.supervisor.launch_until_up(&self.display, self.shown) {
             Ok(greeter) => {
                 self.greeter = greeter;

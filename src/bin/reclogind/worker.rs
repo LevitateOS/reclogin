@@ -101,8 +101,6 @@ pub enum ToWorker {
     },
     /// The answer to the last `Prompt`: the next packet is the secret, raw.
     Answer,
-    /// The console has been switched to the worker's VT.
-    Shown,
     /// Abandon the login; or, once the session runs, end it.
     Cancel,
 }
@@ -127,7 +125,6 @@ pub enum Command {
         console: u32,
     },
     Answer(Secret),
-    Shown,
     Cancel,
 }
 
@@ -175,7 +172,6 @@ pub fn receive(channel: &Channel) -> io::Result<Option<Command>> {
             console,
         }),
         Some((ToWorker::Answer, _)) => channel.recv_secret()?.map(Command::Answer),
-        Some((ToWorker::Shown, _)) => Some(Command::Shown),
         Some((ToWorker::Cancel, _)) => Some(Command::Cancel),
     })
 }
@@ -187,7 +183,6 @@ impl Command {
             Command::StartGuest { .. } => "start_guest",
             Command::StartAuto { .. } => "start_auto",
             Command::Answer(_) => "answer",
-            Command::Shown => "shown",
             Command::Cancel => "cancel",
         }
     }
@@ -247,7 +242,6 @@ impl Framed for ToWorker {
             ToWorker::StartGuest { .. } => "start_guest",
             ToWorker::StartAuto { .. } => "start_auto",
             ToWorker::Answer => "answer",
-            ToWorker::Shown => "shown",
             ToWorker::Cancel => "cancel",
         }
     }

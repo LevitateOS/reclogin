@@ -58,7 +58,7 @@ pub const SOCKET_FD: i32 = 3;
 const HELPER_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// How long start-up waits for the helper's first report.
-const FIRST_REPORT: Duration = Duration::from_millis(500);
+const FIRST_REPORT: Duration = Duration::from_secs(2);
 /// A helper that lived this long starts its next back-off from the least.
 const LIVED_WELL: Duration = Duration::from_secs(60);
 const BACK_OFF_LEAST: Duration = Duration::from_secs(1);
@@ -237,6 +237,18 @@ struct Helper {
     since: Instant,
 }
 
+impl Helper {
+    /// `SIGTERM`, unless it has ended and been reaped: its number may be
+    /// another process's by then.
+    fn ask_to_end(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            unsafe {
+                libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+            }
+        }
+    }
+}
+
 /// The request waiting for the helper's `done`. One at a time.
 enum Pending {
     Activate { request: u64, console: u32 },
@@ -373,11 +385,9 @@ impl Service {
     }
 
     /// Signal the helper to stop without waiting (for parallel shutdown).
-    pub fn begin_stop(&self) {
-        if let Some(helper) = &self.helper {
-            unsafe {
-                libc::kill(helper.child.id() as libc::pid_t, libc::SIGTERM);
-            }
+    pub fn begin_stop(&mut self) {
+        if let Some(helper) = &mut self.helper {
+            helper.ask_to_end();
         }
     }
 
@@ -507,9 +517,7 @@ impl Service {
     /// 500 ms in 5 ms steps, then force-kill.
     pub fn stop(&mut self) {
         if let Some(mut helper) = self.helper.take() {
-            unsafe {
-                libc::kill(helper.child.id() as libc::pid_t, libc::SIGTERM);
-            }
+            helper.ask_to_end();
             let deadline = Instant::now() + Duration::from_millis(500);
             while Instant::now() < deadline {
                 if !matches!(helper.child.try_wait(), Ok(None)) {

@@ -773,9 +773,8 @@ fn wait_until_shown(console: u32, channel: &Channel) -> bool {
             );
             return true;
         }
-        match channel.wait_readable(50) {
+        match channel.wait_readable(10) {
             Ok(true) => match receive(channel) {
-                Ok(Some(Command::Shown)) => return true,
                 Ok(Some(Command::Cancel)) | Ok(None) | Err(_) => return false,
                 Ok(Some(_)) => {}
             },

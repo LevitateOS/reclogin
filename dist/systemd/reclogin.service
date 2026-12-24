@@ -8,7 +8,9 @@
 
 [Unit]
 Description=reclogin login screen
-After=systemd-logind.service dbus.socket
+# Not before systemd-user-sessions: until it has run, pam_nologin refuses
+# everyone but root, an automatic login too.
+After=systemd-user-sessions.service systemd-logind.service dbus.socket
 After=getty@tty7.service plymouth-quit.service
 Wants=dbus.socket
 Conflicts=getty@tty7.service
@@ -33,7 +35,7 @@ RestartPreventExitStatus=2 3
 KillMode=mixed
 # reclogind's stop can take up to 15 seconds (a login being set up is
 # waited for), plus the greeter's two.
-TimeoutStopSec=5
+TimeoutStopSec=30
 StandardInput=null
 StandardOutput=journal
 StandardError=journal

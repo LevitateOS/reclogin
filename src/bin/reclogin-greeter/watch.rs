@@ -274,6 +274,10 @@ impl Greeter {
                     log(WHO, format_args!("looking at the screens: {e:#}"));
                 }
                 self.watch.rescan_failed = true;
+                // The device may be gone, and a flip on it never completes:
+                // the next frame tells, and reclogind then finds another one.
+                self.screen.pause();
+                self.dirty = true;
                 return;
             }
         };

@@ -34,7 +34,7 @@ pub struct Look {
     /// re-scaling on every frame when multiple monitors differ in size).
     backgrounds: Vec<Pixmap>,
     /// Cached parsed SVG paths for line icons (keyed by static path slice pointer).
-    icon_paths: std::cell::RefCell<std::collections::HashMap<usize, Path>>,
+    icon_paths: std::cell::RefCell<std::collections::HashMap<usize, Option<Path>>>,
 }
 
 impl Look {
@@ -168,8 +168,8 @@ fn load_art(brand: &Brand, first: usize) -> Option<Pixmap> {
 /// `fill` without art.
 fn cover(art: Option<&Pixmap>, w: u32, h: u32, fill: Rgb) -> Pixmap {
     let mut out = Pixmap::new(w.max(1), h.max(1)).expect("pixmap size");
+    out.fill(tiny_skia::Color::from_rgba8(fill.0, fill.1, fill.2, 255));
     let Some(art) = art else {
-        out.fill(tiny_skia::Color::from_rgba8(fill.0, fill.1, fill.2, 255));
         return out;
     };
     if art.width() == out.width() && art.height() == out.height() {
@@ -366,8 +366,10 @@ impl Painter<'_> {
                     let mut cache = self.look.icon_paths.borrow_mut();
                     let entry = cache
                         .entry(key)
-                        .or_insert_with(|| svgpath::parse(d).expect("valid static icon path"));
-                    self.pixmap.stroke_path(entry, &p, &stroke, transform, None);
+                        .or_insert_with(|| svgpath::parse(d));
+                    if let Some(path) = entry {
+                        self.pixmap.stroke_path(path, &p, &stroke, transform, None);
+                    }
                 }
                 Shape::Circle(cx, cy, r) => {
                     if let Some(path) = PathBuilder::from_circle(*cx, *cy, *r) {

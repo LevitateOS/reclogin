@@ -416,7 +416,9 @@ impl XServer {
                         events: libc::POLLIN,
                         revents: 0,
                     };
-                    let ms = left.as_millis().min(i32::MAX as u128) as libc::c_int;
+                    // Not longer: the output is read meanwhile, so that a
+                    // server with much to say is not stuck on a full pipe.
+                    let ms = left.as_millis().min(100) as libc::c_int;
                     unsafe {
                         libc::poll(&mut pollfd, 1, ms.max(1));
                     }

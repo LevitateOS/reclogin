@@ -127,10 +127,8 @@ impl Screen {
             primary: 0,
             asleep: false,
         };
-        screen.rescan(false)?;
-        if screen.outputs.is_empty() {
-            screen.rescan(true)?;
-        }
+        // Probed: the kernel may not know yet, or no longer, what is plugged in.
+        screen.rescan(true)?;
         if screen.outputs.is_empty() {
             bail!("no connected screen");
         }

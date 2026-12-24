@@ -2,8 +2,10 @@
 //! login console is shown.
 //!
 //! - At start-up its driver may still be loading: [`Display::open_waiting`]
-//!   looks again every second for up to 30 seconds before it gives up, and
-//!   nothing counts as a greeter failure meanwhile.
+//!   keeps looking for up to 30 seconds before it gives up, and nothing
+//!   counts as a greeter failure meanwhile. The firmware's framebuffer is
+//!   only a stand-in until the graphics driver has loaded, which takes that
+//!   device away: it is used when no driver came within five seconds.
 //! - Opening the device while nobody is its master makes the opener the
 //!   master. When reclogind starts behind a user's console it lets go at
 //!   once ([`Display::give_up_quietly`]), so that a desktop started from that
@@ -36,9 +38,23 @@ impl AsFd for Display {
 impl Device for Display {}
 impl ControlDevice for Display {}
 
-/// How long start-up waits for a display device to appear, looking once a
-/// second.
-const APPEAR_WITHIN: u32 = 30;
+/// How long start-up waits for a display device to appear, in seconds.
+const APPEAR_WITHIN: u64 = 30;
+/// How long it waits for a graphics card's own driver, or for a device that
+/// is there but cannot be used (one just being taken away).
+const DRIVER_WITHIN: Duration = Duration::from_secs(5);
+/// The drivers of the framebuffer the firmware set up.
+const FIRMWARE_DRIVERS: [&str; 4] = ["simpledrm", "efidrm", "vesadrm", "ofdrm"];
+
+/// Whether the computer has a graphics card on PCI (class 03).
+fn has_graphics_card() -> bool {
+    std::fs::read_dir("/sys/bus/pci/devices").is_ok_and(|devices| {
+        devices.flatten().any(|device| {
+            std::fs::read_to_string(device.path().join("class"))
+                .is_ok_and(|class| class.starts_with("0x03"))
+        })
+    })
+}
 
 /// Why no display could be opened.
 enum Missing {
@@ -49,15 +65,32 @@ enum Missing {
 
 impl Display {
     /// [`Display::open`], but when there is no display device at all yet
-    /// (its driver still loading at boot), look again every second for up
-    /// to 30 seconds.
+    /// (its driver still loading at boot), keep looking for up to 30
+    /// seconds, and up to five for more than the firmware's framebuffer.
     pub fn open_waiting() -> Result<Display> {
         let start = std::time::Instant::now();
-        let deadline = start + Duration::from_secs(APPEAR_WITHIN as u64);
+        let deadline = start + Duration::from_secs(APPEAR_WITHIN);
         let mut backoff_ms = 10u64;
         let mut warned = false;
+        let mut stand_in = false;
         loop {
+            let driver_time = start.elapsed() < DRIVER_WITHIN;
             match Display::find() {
+                Ok(display) if driver_time && display.is_firmware() && has_graphics_card() => {
+                    if !stand_in {
+                        stand_in = true;
+                        log(
+                            "reclogind",
+                            "only the firmware's framebuffer yet; waiting up to 5 seconds for the graphics driver",
+                        );
+                    }
+                    // Closed, or the driver could not take the device over.
+                    drop(display);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(Missing::Unusable(_)) if driver_time => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 Ok(display) => {
                     if warned {
                         log(
@@ -89,6 +122,20 @@ impl Display {
                 Err(Missing::Unusable(why)) => bail!("no usable display device: {why}"),
             }
         }
+    }
+
+    /// Whether this is the framebuffer the firmware set up, not a driver's.
+    fn is_firmware(&self) -> bool {
+        self.get_driver().is_ok_and(|driver| {
+            FIRMWARE_DRIVERS
+                .iter()
+                .any(|name| driver.name() == std::ffi::OsStr::new(name))
+        })
+    }
+
+    /// Whether the device was taken away while it was held.
+    pub fn gone(&self) -> bool {
+        self.resource_handles().is_err()
     }
 
     /// The first `/dev/dri/card*` that can set modes, preferring one with a

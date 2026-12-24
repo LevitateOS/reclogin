@@ -115,6 +115,9 @@ pub struct Login {
     /// came back: only from that console is the display taken (`console.rs`,
     /// `Daemon::login_console_wanted`).
     ended_console: Option<u32>,
+    /// The login console was asked for from this ended session's console:
+    /// asked again until it is shown (`Daemon::login_ask_again`).
+    returning: Option<(u32, Instant)>,
     /// Whether `begin {who: guest}` may start a guest, set at start
     /// (`guest::at_start`); refused until then.
     pub(crate) guest: guest::Setting,
@@ -299,6 +302,7 @@ impl Login {
     /// desktop left behind being ended.
     pub fn wants_tick(&self) -> bool {
         !self.orphans.is_empty()
+            || self.returning.is_some()
             || self.worker.as_ref().is_some_and(|w| {
                 w.ending_since.is_some()
                     || w.show_by.is_some()
@@ -885,7 +889,10 @@ impl Daemon {
                 }
                 w.phase = Phase::Starting;
                 w.show_by = Some(Instant::now() + SHOW_WITHIN);
-                self.let_greeter_go(console);
+                self.let_greeter_go();
+                if let Err(e) = self.console.switch_to(console) {
+                    log(WHO, format_args!("showing console {console}: {e}"));
+                }
                 Next::Continue
             }
             FromWorker::Started {
@@ -918,23 +925,21 @@ impl Daemon {
         }
     }
 
-    /// The greeter is stopped and the display and input devices are released.
-    /// Switch to the session console right after releasing display/inputs so
-    /// the VT switch overlaps with greeter teardown and wakes the worker via
-    /// `ToWorker::Shown`.
-    fn let_greeter_go(&mut self, console: u32) {
+    /// The greeter is told it succeeded, paused and stopped; the display
+    /// and the input devices are given up. Its exit is marked as expected
+    /// before anything is sent, so that one dying right then is not counted.
+    fn let_greeter_go(&mut self) {
         self.login.greeter_away = true;
         self.logind.set_paused(true);
         self.supervisor.stopping(self.greeter.child.id());
+        let _ = self.send(&ToGreeter::AuthResult {
+            ok: true,
+            text: String::new(),
+        });
+        let _ = self.send(&ToGreeter::Pause);
         self.inputs.revoke_all();
         self.display.give_up();
         self.shown = false;
-        if let Err(e) = self.console.switch_to(console) {
-            log(WHO, format_args!("showing console {console}: {e}"));
-        }
-        if let Some(ch) = self.login.worker.as_ref().and_then(|w| w.channel.as_ref()) {
-            let _ = ch.send(&ToWorker::Shown, &[]);
-        }
         self.stop_greeter();
     }
 
@@ -1059,6 +1064,7 @@ impl Daemon {
                 if let Err(e) = self.console.switch_to(self.console.number) {
                     log(WHO, format_args!("showing the login console: {e}"));
                 }
+                self.login.returning = ended.map(|console| (console, Instant::now()));
             } else {
                 log(
                     WHO,
@@ -1123,11 +1129,29 @@ impl Daemon {
         }
     }
 
+    /// The kernel forgets a switch away from a console whose session has not
+    /// given it back yet (a session ended from outside, whose desktop still
+    /// runs): ask again, for ten seconds, while that console is still shown.
+    fn login_ask_again(&mut self) {
+        let Some((ended, since)) = self.login.returning else {
+            return;
+        };
+        if self.login.worker.is_some()
+            || self.console.active() != Some(ended)
+            || since.elapsed() >= Duration::from_secs(10)
+        {
+            self.login.returning = None;
+        } else if let Err(e) = self.console.switch_to(self.console.number) {
+            log(WHO, format_args!("showing the login console again: {e}"));
+        }
+    }
+
     /// The timed part, run on every turn of the main loop: a worker asked
     /// to end that has not is killed; the session's console must be shown
     /// within `SHOW_WITHIN`; desktops left behind are ended.
     pub(crate) fn login_tick(&mut self) -> Next {
         let now = Instant::now();
+        self.login_ask_again();
         if let Some(w) = self.login.worker.as_mut() {
             // A worker whose desktop ended has a minute to close; then it is
             // asked to end and killed at once by the step below (which is
