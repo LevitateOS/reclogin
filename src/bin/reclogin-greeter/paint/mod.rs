@@ -33,6 +33,8 @@ pub struct Look {
     /// The background cached at up to four recent screen sizes (avoids
     /// re-scaling on every frame when multiple monitors differ in size).
     backgrounds: Vec<Pixmap>,
+    /// Cached parsed SVG paths for line icons (keyed by static path slice pointer).
+    icon_paths: std::cell::RefCell<std::collections::HashMap<usize, Path>>,
 }
 
 impl Look {
@@ -66,6 +68,7 @@ impl Look {
             mark,
             text,
             backgrounds: Vec::new(),
+            icon_paths: std::cell::RefCell::new(std::collections::HashMap::new()),
         })
     }
 
@@ -165,10 +168,14 @@ fn load_art(brand: &Brand, first: usize) -> Option<Pixmap> {
 /// `fill` without art.
 fn cover(art: Option<&Pixmap>, w: u32, h: u32, fill: Rgb) -> Pixmap {
     let mut out = Pixmap::new(w.max(1), h.max(1)).expect("pixmap size");
-    out.fill(tiny_skia::Color::from_rgba8(fill.0, fill.1, fill.2, 255));
     let Some(art) = art else {
+        out.fill(tiny_skia::Color::from_rgba8(fill.0, fill.1, fill.2, 255));
         return out;
     };
+    if art.width() == out.width() && art.height() == out.height() {
+        out.data_mut().copy_from_slice(art.data());
+        return out;
+    }
     let scale = (w as f32 / art.width() as f32).max(h as f32 / art.height() as f32);
     let dx = (w as f32 - art.width() as f32 * scale) / 2.0;
     let dy = (h as f32 - art.height() as f32 * scale) / 2.0;
@@ -353,15 +360,25 @@ impl Painter<'_> {
         };
         let p = paint(color);
         for shape in icon.shapes {
-            let path = match shape {
-                Shape::Path(d) => svgpath::parse(d),
-                Shape::Circle(cx, cy, r) => PathBuilder::from_circle(*cx, *cy, *r),
-                Shape::Rect(rx, ry, rw, rh) => {
-                    Rect::from_xywh(*rx, *ry, *rw, *rh).map(PathBuilder::from_rect)
+            match shape {
+                Shape::Path(d) => {
+                    let key = d.as_ptr() as usize;
+                    let mut cache = self.look.icon_paths.borrow_mut();
+                    let entry = cache
+                        .entry(key)
+                        .or_insert_with(|| svgpath::parse(d).expect("valid static icon path"));
+                    self.pixmap.stroke_path(entry, &p, &stroke, transform, None);
                 }
-            };
-            if let Some(path) = path {
-                self.pixmap.stroke_path(&path, &p, &stroke, transform, None);
+                Shape::Circle(cx, cy, r) => {
+                    if let Some(path) = PathBuilder::from_circle(*cx, *cy, *r) {
+                        self.pixmap.stroke_path(&path, &p, &stroke, transform, None);
+                    }
+                }
+                Shape::Rect(rx, ry, rw, rh) => {
+                    if let Some(path) = Rect::from_xywh(*rx, *ry, *rw, *rh).map(PathBuilder::from_rect) {
+                        self.pixmap.stroke_path(&path, &p, &stroke, transform, None);
+                    }
+                }
             }
         }
     }

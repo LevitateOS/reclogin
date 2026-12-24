@@ -34,7 +34,7 @@ pub fn configured(conf_dir: &Path, vconsole: &Path, rules_xml: &Path) -> Vec<Lay
     if setting.layout.trim().is_empty() {
         setting = read_vconsole(vconsole);
     }
-    let rules = std::fs::read_to_string(rules_xml).unwrap_or_default();
+    let rules = load_rules_cached(rules_xml);
     let layouts: Vec<&str> = setting.layout.split(',').map(str::trim).collect();
     let variants: Vec<&str> = setting.variant.split(',').map(str::trim).collect();
     let mut out = Vec::new();
@@ -69,6 +69,36 @@ pub fn configured(conf_dir: &Path, vconsole: &Path, rules_xml: &Path) -> Vec<Lay
         });
     }
     out
+}
+
+fn load_rules_cached(rules_xml: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Mutex, OnceLock};
+    type Stamp = (std::path::PathBuf, u64, u64, i64, i64);
+    static CACHE: OnceLock<Mutex<Option<(Stamp, String)>>> = OnceLock::new();
+    let Ok(meta) = std::fs::metadata(rules_xml) else {
+        return String::new();
+    };
+    let stamp = (
+        rules_xml.to_path_buf(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    );
+    let cell = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some((ref cached_stamp, ref text)) = *guard {
+            if *cached_stamp == stamp {
+                return text.clone();
+            }
+        }
+    }
+    let text = std::fs::read_to_string(rules_xml).unwrap_or_default();
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some((stamp, text.clone()));
+    }
+    text
 }
 
 fn read_setting(conf_dir: &Path) -> Setting {

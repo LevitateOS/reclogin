@@ -1260,7 +1260,12 @@ fn sweep() -> Result<(), String> {
             return Ok(());
         }
         match kill_as_guest(&sweeper) {
-            Ok(()) => ran = true,
+            Ok(()) => {
+                ran = true;
+                if guest_processes() == 0 {
+                    return Ok(());
+                }
+            }
             Err(why) => {
                 failures += 1;
                 log(WHO, format_args!("a sweep helper failed: {why}"));

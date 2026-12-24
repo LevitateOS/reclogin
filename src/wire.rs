@@ -33,6 +33,7 @@ const HANDLES_MAX: usize = 4;
 /// One end of the socket pair.
 pub struct Channel {
     fd: OwnedFd,
+    recv_buf: std::sync::Mutex<Option<Zeroizing<Vec<u8>>>>,
 }
 
 impl Channel {
@@ -51,11 +52,23 @@ impl Channel {
             return Err(io::Error::last_os_error());
         }
         let (a, b) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        Ok((Channel { fd: a }, Channel { fd: b }))
+        Ok((
+            Channel {
+                fd: a,
+                recv_buf: std::sync::Mutex::new(None),
+            },
+            Channel {
+                fd: b,
+                recv_buf: std::sync::Mutex::new(None),
+            },
+        ))
     }
 
     pub fn from_fd(fd: OwnedFd) -> Channel {
-        Channel { fd }
+        Channel {
+            fd,
+            recv_buf: std::sync::Mutex::new(None),
+        }
     }
 
     pub fn into_fd(self) -> OwnedFd {
@@ -93,7 +106,8 @@ impl Channel {
                 ),
             ));
         }
-        let mut line = Zeroizing::new(Vec::with_capacity(MESSAGE_MAX + 1));
+        // Start small to avoid per-message 128 KiB mmap/munmap churn; serde grows if needed.
+        let mut line = Zeroizing::new(Vec::with_capacity(512));
         serde_json::to_writer(&mut *line, message).map_err(io::Error::other)?;
         if line.len() >= MESSAGE_MAX {
             return Err(io::Error::new(
@@ -225,7 +239,11 @@ impl Channel {
     /// has closed. A message whose handle count differs from what it
     /// announces is an error, and the handles are closed.
     pub fn recv<M: DeserializeOwned + Framed>(&self) -> io::Result<Option<(M, Vec<OwnedFd>)>> {
-        let mut buffer = Zeroizing::new(vec![0u8; MESSAGE_MAX]);
+        let mut guard = self
+            .recv_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let buffer = guard.get_or_insert_with(|| Zeroizing::new(vec![0u8; MESSAGE_MAX]));
         let mut iov = libc::iovec {
             iov_base: buffer.as_mut_ptr().cast(),
             iov_len: buffer.len(),
@@ -250,6 +268,7 @@ impl Channel {
 
         let handles = take_handles(&header);
         if header.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
+            buffer[..got].fill(0);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "message or handles cut off",
@@ -258,30 +277,9 @@ impl Channel {
         if got == 0 {
             return Ok(None);
         }
-        let mut line = &buffer[..got];
-        if let Some(stripped) = line.strip_suffix(b"\n") {
-            line = stripped;
-        }
-        // serde's own error text is never passed on: it can quote what it
-        // could not read, which may be typed text.
-        let message: M = serde_json::from_slice(line).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("an unreadable message of {} bytes", line.len()),
-            )
-        })?;
-        if handles.len() != message.handles() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "message {} came with {} handles, it announces {}",
-                    message.kind(),
-                    handles.len(),
-                    message.handles()
-                ),
-            ));
-        }
-        Ok(Some((message, handles)))
+        let result = parse_received::<M>(&buffer[..got], handles);
+        buffer[..got].fill(0);
+        result.map(Some)
     }
 
     /// Wait until a message can be read, at most `timeout_ms` (-1: forever).
@@ -315,6 +313,33 @@ impl AsRawFd for Channel {
     fn as_raw_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
     }
+}
+
+fn parse_received<M: DeserializeOwned + Framed>(
+    raw: &[u8],
+    handles: Vec<OwnedFd>,
+) -> io::Result<(M, Vec<OwnedFd>)> {
+    let line = raw.strip_suffix(b"\n").unwrap_or(raw);
+    // serde's own error text is never passed on: it can quote what it
+    // could not read, which may be typed text.
+    let message: M = serde_json::from_slice(line).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("an unreadable message of {} bytes", line.len()),
+        )
+    })?;
+    if handles.len() != message.handles() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "message {} came with {} handles, it announces {}",
+                message.kind(),
+                handles.len(),
+                message.handles()
+            ),
+        ));
+    }
+    Ok((message, handles))
 }
 
 /// The handles of a received packet, owned (so closed when dropped).

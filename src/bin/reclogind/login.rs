@@ -885,10 +885,7 @@ impl Daemon {
                 }
                 w.phase = Phase::Starting;
                 w.show_by = Some(Instant::now() + SHOW_WITHIN);
-                self.let_greeter_go();
-                if let Err(e) = self.console.switch_to(console) {
-                    log(WHO, format_args!("showing console {console}: {e}"));
-                }
+                self.let_greeter_go(console);
                 Next::Continue
             }
             FromWorker::Started {
@@ -921,21 +918,23 @@ impl Daemon {
         }
     }
 
-    /// The greeter is told it succeeded, paused and stopped; the display
-    /// and the input devices are given up. Its exit is marked as expected
-    /// before anything is sent, so that one dying right then is not counted.
-    fn let_greeter_go(&mut self) {
+    /// The greeter is stopped and the display and input devices are released.
+    /// Switch to the session console right after releasing display/inputs so
+    /// the VT switch overlaps with greeter teardown and wakes the worker via
+    /// `ToWorker::Shown`.
+    fn let_greeter_go(&mut self, console: u32) {
         self.login.greeter_away = true;
         self.logind.set_paused(true);
         self.supervisor.stopping(self.greeter.child.id());
-        let _ = self.send(&ToGreeter::AuthResult {
-            ok: true,
-            text: String::new(),
-        });
-        let _ = self.send(&ToGreeter::Pause);
         self.inputs.revoke_all();
         self.display.give_up();
         self.shown = false;
+        if let Err(e) = self.console.switch_to(console) {
+            log(WHO, format_args!("showing console {console}: {e}"));
+        }
+        if let Some(ch) = self.login.worker.as_ref().and_then(|w| w.channel.as_ref()) {
+            let _ = ch.send(&ToWorker::Shown, &[]);
+        }
         self.stop_greeter();
     }
 

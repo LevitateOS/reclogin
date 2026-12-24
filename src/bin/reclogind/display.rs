@@ -160,12 +160,19 @@ impl Display {
     /// master may not have let go yet, so this tries for two seconds.
     pub fn take(&self) -> std::io::Result<()> {
         let mut result = self.acquire_master_lock();
-        for _ in 0..10 {
-            if result.is_ok() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(200));
+        if result.is_ok() {
+            return result;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut backoff_ms = 5u64;
+        while std::time::Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            std::thread::sleep(Duration::from_millis(backoff_ms).min(left));
             result = self.acquire_master_lock();
+            if result.is_ok() {
+                return result;
+            }
+            backoff_ms = (backoff_ms * 2).min(100);
         }
         result
     }

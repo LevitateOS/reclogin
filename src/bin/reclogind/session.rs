@@ -727,14 +727,17 @@ fn user_bus_appears(uid: libc::uid_t) -> bool {
         } else {
             Duration::ZERO
         };
+    let mut backoff_ms = 5u64;
     loop {
         if Path::new(&bus).exists() {
             return true;
         }
-        if Instant::now() >= deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(backoff_ms).min(left));
+        backoff_ms = (backoff_ms * 2).min(50);
     }
 }
 
@@ -772,6 +775,7 @@ fn wait_until_shown(console: u32, channel: &Channel) -> bool {
         }
         match channel.wait_readable(50) {
             Ok(true) => match receive(channel) {
+                Ok(Some(Command::Shown)) => return true,
                 Ok(Some(Command::Cancel)) | Ok(None) | Err(_) => return false,
                 Ok(Some(_)) => {}
             },
@@ -852,15 +856,32 @@ pub(crate) fn reap(pid: libc::pid_t) -> Option<i32> {
 
 /// End the desktop: its whole process group gets `SIGTERM`, then `SIGKILL`.
 pub(crate) fn end(pid: libc::pid_t) -> i32 {
+    let pidfd = pidfd_open(pid);
     unsafe {
         libc::kill(-pid, libc::SIGTERM);
     }
     let deadline = Instant::now() + END_TIMEOUT;
-    while Instant::now() < deadline {
+    loop {
         if let Some(status) = reap(pid) {
             return status;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        if let Some(ref pfd) = pidfd {
+            let mut pollfd = libc::pollfd {
+                fd: pfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ms = left.as_millis().min(i32::MAX as u128) as libc::c_int;
+            unsafe {
+                libc::poll(&mut pollfd, 1, ms.max(1));
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(25).min(left));
+        }
     }
     log(WHO, "the session did not end; killing it");
     unsafe {

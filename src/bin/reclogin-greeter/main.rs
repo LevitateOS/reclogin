@@ -152,10 +152,9 @@ fn render_options(args: &[String]) -> Result<Option<sample::Options>> {
 }
 
 /// The first three messages: who we talk to, the display, the state.
-/// reclogind sends nothing else in between; anything else that comes (from
-/// an older reclogind, say) is passed over rather than taken as an error,
-/// and `quit` ends the greeter quietly (`None`).
-fn start(link: &mut Link) -> Result<Option<(PathBuf, OwnedFd, State)>> {
+/// Load Brand + Look as soon as Hello arrives so font/PNG decoding overlaps
+/// with reclogind's logind handshake and Console::take().
+fn start(link: &mut Link) -> Result<Option<(Look, OwnedFd, State)>> {
     let brand_dir = match link.next()? {
         (ToGreeter::Hello { version, brand_dir }, _) if version == VERSION => brand_dir,
         (ToGreeter::Hello { version, .. }, _) => {
@@ -166,6 +165,9 @@ fn start(link: &mut Link) -> Result<Option<(PathBuf, OwnedFd, State)>> {
             reclogin::protocol::Framed::kind(&other)
         ),
     };
+    let brand = Brand::load(&brand_dir)?;
+    let first = paint::random_index(brand.backgrounds.len());
+    let look = Look::load(brand, first)?;
     let passed_over = |other: &ToGreeter, waiting: &str| {
         log(
             WHO,
@@ -194,7 +196,7 @@ fn start(link: &mut Link) -> Result<Option<(PathBuf, OwnedFd, State)>> {
             (other, _) => passed_over(&other, "state"),
         }
     };
-    Ok(Some((brand_dir, display, state)))
+    Ok(Some((look, display, state)))
 }
 
 struct Greeter {
@@ -231,22 +233,36 @@ fn run(locked: bool) -> Result<()> {
     if locked {
         sandbox::no_new_sockets()?;
     }
-    let Some((brand_dir, display, state)) = start(&mut link.borrow_mut())? else {
+    let Some((mut look, display, state)) = start(&mut link.borrow_mut())? else {
         return Ok(());
     };
-    let brand = Brand::load(&brand_dir)?;
-    let first = paint::random_index(brand.backgrounds.len());
-    let look = Look::load(brand, first)?;
-    let screen = Screen::new(display).map_err(|e| e.context(NoMode))?;
+    let mut screen = Screen::new(display).map_err(|e| e.context(NoMode))?;
     let (w, h) = screen.size();
+    let form = Form::new(&state);
+    let mut frame = Pixmap::new(w, h).context("frame size")?;
+    let minute = Local::now().minute();
+    // Put the first frame on screen BEFORE XKB compile + libinput device probing.
+    let hits = {
+        let clock = Clock::at(Local::now(), state.clock_24h);
+        let mut painter = look.begin(&mut frame);
+        screens::draw(
+            &mut painter,
+            &login::View {
+                state: &state,
+                form: &form,
+                clock: &clock,
+            },
+        );
+        let hits = painter.into_hits();
+        screen.present(&frame).map_err(|e| e.context(NoMode))?;
+        hits
+    };
     let layout = state
         .layouts
         .iter()
         .find(|l| l.name == state.current_layout)
         .or(state.layouts.first());
     let input = Input::new(link.clone(), layout, (w, h))?;
-    let form = Form::new(&state);
-    let frame = Pixmap::new(w, h).context("frame size")?;
     let mut greeter = Greeter {
         link,
         look,
@@ -255,17 +271,15 @@ fn run(locked: bool) -> Result<()> {
         state,
         form,
         frame,
-        hits: Vec::new(),
+        hits,
         pending: None,
         paused: false,
-        dirty: true,
+        dirty: false,
         soft_pointer: None,
-        minute: Local::now().minute(),
+        minute,
         watch: watch::Watch::new(),
     };
-    // The first frame sets the mode; `ready` (from which reclogind counts
-    // pings) follows it.
-    greeter.draw().map_err(|e| e.context(NoMode))?;
+    greeter.draw_others();
     greeter.link.borrow().send(&ToDaemon::Ready)?;
     greeter.serve()
 }
@@ -397,6 +411,9 @@ impl Greeter {
     fn on_message(&mut self, message: ToGreeter, _handles: Vec<OwnedFd>) -> Next {
         match message {
             ToGreeter::State(state) => {
+                if *state == self.state {
+                    return Next::Continue;
+                }
                 let layout_changed = state.current_layout != self.state.current_layout
                     || state.layouts != self.state.layouts;
                 self.state = *state;

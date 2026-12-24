@@ -174,7 +174,7 @@ impl Text {
                 .unwrap_or(Style::new(Face::Sans, 16.0, Rgb(0, 0, 0)));
         let metrics = Metrics::new(first.size * scale, self.line_height(&first) * scale);
         let mut buffer = Buffer::new(&mut self.system, metrics);
-        let families = self.families.clone();
+        let families = &self.families;
         let normal = self.normal;
         let line_height = move |style: &Style| {
             style.line_height.unwrap_or(normal[index(style.face)]) * style.size
@@ -287,13 +287,14 @@ impl Text {
                             continue;
                         }
                         let a = u32::from(cover);
+                        let inv = 255 - a;
                         let o = ((py * pw + px) * 4) as usize;
                         for c in 0..3 {
-                            data[o + c] = ((u32::from(src[c]) * a
-                                + u32::from(data[o + c]) * (255 - a))
-                                / 255) as u8;
+                            let x = u32::from(src[c]) * a + u32::from(data[o + c]) * inv;
+                            data[o + c] = ((x + 1 + (x >> 8)) >> 8) as u8;
                         }
-                        data[o + 3] = ((255 * a + u32::from(data[o + 3]) * (255 - a)) / 255) as u8;
+                        let xa = 255 * a + u32::from(data[o + 3]) * inv;
+                        data[o + 3] = ((xa + 1 + (xa >> 8)) >> 8) as u8;
                     }
                 }
             }

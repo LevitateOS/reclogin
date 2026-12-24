@@ -150,8 +150,11 @@ impl Greeter {
     }
 
     /// The keys' letters follow the layout: read the keymap again when the
-    /// layout changed.
+    /// layout changed (only when the on-screen keyboard is visible).
     pub(crate) fn sync_keyboard(&mut self) {
+        if !crate::osk::visible(&self.form, &self.state) {
+            return;
+        }
         let serial = self.input.layout_serial();
         if self.form.keyboard.table_serial != Some(serial) {
             self.form.keyboard.table = self.input.key_table();

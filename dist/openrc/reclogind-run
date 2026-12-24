@@ -58,5 +58,8 @@ while :; do
 done
 
 rm -f "$PIDFILE"
-"$RECLOGIND" --reset-console 7 || true
+# Clean exit (0) already restored console 7 in reclogind::give_back().
+if [ "$status" -ne 0 ]; then
+	"$RECLOGIND" --reset-console 7 || true
+fi
 exit "$status"

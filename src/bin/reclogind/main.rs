@@ -237,14 +237,13 @@ fn run(options: Options) -> Result<()> {
     // below, and the screen offers Guest only once it finished clean.
     let guest = guest::at_start(&loaded.config);
 
-    // The login service first (its helper has a moment to report): a console
-    // that belongs to a running user session is not taken from it.
-    let logind = logind::Service::start();
+    // Spawn the logind helper first, then open the display while the helper
+    // connects to D-Bus and gathers its first report in parallel.
+    let mut logind = logind::Service::spawn_only();
+    let display = Display::open_waiting()?;
+    logind.wait_first_report();
     let active = console::active_console();
     let take_over = !active.is_some_and(|n| logind.session_on(n));
-    // The display before the console: at boot its driver may still be
-    // loading, and the console shown stays usable while we wait for it.
-    let display = Display::open_waiting()?;
     // Every early return below drops `console`, which gives it back.
     let mut console = Console::take(options.console, take_over)?;
     if take_over {
@@ -311,6 +310,8 @@ fn run(options: Options) -> Result<()> {
 
     let result = daemon.serve(&signals);
     daemon.end_login();
+    // Signal greeter and logind helper in parallel before reaping both.
+    daemon.logind.begin_stop();
     daemon.stop_greeter();
     daemon.logind.stop();
     daemon.give_back();

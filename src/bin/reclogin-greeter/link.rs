@@ -118,6 +118,10 @@ impl Link {
                     );
                     return Err(libc::EACCES);
                 }
+                ToGreeter::Quit => {
+                    self.queue.push_back((ToGreeter::Quit, handles));
+                    return Err(libc::ECANCELED);
+                }
                 other => self.queue.push_back((other, handles)),
             }
         }

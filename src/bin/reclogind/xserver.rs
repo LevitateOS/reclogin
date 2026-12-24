@@ -404,9 +404,25 @@ impl XServer {
                 libc::kill(-self.pid, libc::SIGTERM);
             }
             let deadline = Instant::now() + STOP_TIMEOUT;
-            while self.reap().is_none() && Instant::now() < deadline {
+            while self.reap().is_none() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
                 self.drain();
-                std::thread::sleep(Duration::from_millis(100));
+                if let Some(ref pfd) = self.pidfd {
+                    let mut pollfd = libc::pollfd {
+                        fd: pfd.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let ms = left.as_millis().min(i32::MAX as u128) as libc::c_int;
+                    unsafe {
+                        libc::poll(&mut pollfd, 1, ms.max(1));
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(25).min(left));
+                }
             }
             if self.reap().is_none() {
                 log(WHO, "the X server did not end; killing it");

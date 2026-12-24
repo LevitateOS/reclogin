@@ -25,7 +25,7 @@
   },
   "backgrounds": ["tree.png", "balloon.png", "greenhouse.png"],
   "fonts": {
-    "files": ["Newsreader.ttf", "Newsreader-Italic.ttf", "NewsreaderDisplay.ttf", "NewsreaderDisplay-Italic.ttf", "InstrumentSans.ttf"],
+    "files": ["Newsreader.ttf", "NewsreaderDisplay.ttf", "NewsreaderDisplay-Italic.ttf", "InstrumentSans.ttf"],
     "serif": "Newsreader",
     "serif_display": "Newsreader Display",
     "sans": "Instrument Sans"

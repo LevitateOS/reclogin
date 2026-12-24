@@ -127,7 +127,10 @@ impl Screen {
             primary: 0,
             asleep: false,
         };
-        screen.rescan(true)?;
+        screen.rescan(false)?;
+        if screen.outputs.is_empty() {
+            screen.rescan(true)?;
+        }
         if screen.outputs.is_empty() {
             bail!("no connected screen");
         }
@@ -587,17 +590,15 @@ fn write_frame(card: &Card, target: &mut Target, size: (u32, u32), frame: &Pixma
     for row in 0..h as usize {
         let line = &mut out[row * pitch..row * pitch + row_bytes];
         let from = &src[row * row_bytes..(row + 1) * row_bytes];
+        // Write aligned 32-bit XRGB8888 pixels to minimize WC bus writes.
         for (o, i) in line
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
             .zip(from.as_chunks::<4>().0)
         {
-            // Opaque RGBA to XRGB8888 (bytes B, G, R, X).
-            o[0] = i[2];
-            o[1] = i[1];
-            o[2] = i[0];
-            o[3] = 0;
+            let px = u32::from(i[2]) | (u32::from(i[1]) << 8) | (u32::from(i[0]) << 16);
+            *o = px.to_ne_bytes();
         }
     }
     Ok(())

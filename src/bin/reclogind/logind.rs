@@ -309,16 +309,38 @@ impl Service {
         }
     }
 
-    /// Start the helper and wait (at most two seconds) for its first report,
-    /// so that the console shown at start-up can be judged: a console that
-    /// belongs to a running user session is not taken from it. Without a
-    /// report (no helper, no bus yet) the view is empty and the login
-    /// console is shown as it always was.
-    pub fn start() -> Service {
+    /// Spawn the helper without waiting for its first report, so DRM open and
+    /// driver probing can overlap with the D-Bus/logind handshake.
+    pub fn spawn_only() -> Service {
         let mut service = Service::new();
         service.spawn();
-        service.wait_first_report();
         service
+    }
+
+    /// Wait (at most `FIRST_REPORT`) for the helper's first report.
+    pub fn wait_first_report(&mut self) {
+        let deadline = Instant::now() + FIRST_REPORT;
+        loop {
+            let Some(helper) = &self.helper else {
+                return;
+            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                log(WHO, "no report from the login service yet; going on");
+                return;
+            }
+            match helper.channel.wait_readable(left.as_millis() as i32 + 1) {
+                Ok(true) => match self.receive() {
+                    Received::Report(_) => return,
+                    Received::Gone => {
+                        self.lost();
+                        return;
+                    }
+                    _ => {}
+                },
+                _ => return,
+            }
+        }
     }
 
     /// Whether `console` is the console of a running user session on
@@ -350,27 +372,11 @@ impl Service {
         }
     }
 
-    fn wait_first_report(&mut self) {
-        let deadline = Instant::now() + FIRST_REPORT;
-        loop {
-            let Some(helper) = &self.helper else {
-                return;
-            };
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                log(WHO, "no report from the login service yet; going on");
-                return;
-            }
-            match helper.channel.wait_readable(left.as_millis() as i32 + 1) {
-                Ok(true) => match self.receive() {
-                    Received::Report(_) => return,
-                    Received::Gone => {
-                        self.lost();
-                        return;
-                    }
-                    _ => {}
-                },
-                _ => return,
+    /// Signal the helper to stop without waiting (for parallel shutdown).
+    pub fn begin_stop(&self) {
+        if let Some(helper) = &self.helper {
+            unsafe {
+                libc::kill(helper.child.id() as libc::pid_t, libc::SIGTERM);
             }
         }
     }

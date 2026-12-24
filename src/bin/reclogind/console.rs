@@ -236,7 +236,7 @@ impl Console {
             && self.previous != self.number
             && active_of(self.tty0.as_raw_fd()) == Some(self.number)
         {
-            step("showing the first console", self.show(self.previous));
+            step("showing the first console", self.switch_to(self.previous));
         }
     }
 }
