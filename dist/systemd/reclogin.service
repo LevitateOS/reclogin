@@ -8,9 +8,9 @@
 
 [Unit]
 Description=reclogin login screen
-After=systemd-user-sessions.service systemd-logind.service dbus.service
+After=systemd-logind.service dbus.socket
 After=getty@tty7.service plymouth-quit.service
-Wants=dbus.service
+Wants=dbus.socket
 Conflicts=getty@tty7.service
 StartLimitIntervalSec=60
 StartLimitBurst=3
@@ -33,7 +33,7 @@ RestartPreventExitStatus=2 3
 KillMode=mixed
 # reclogind's stop can take up to 15 seconds (a login being set up is
 # waited for), plus the greeter's two.
-TimeoutStopSec=30
+TimeoutStopSec=5
 StandardInput=null
 StandardOutput=journal
 StandardError=journal

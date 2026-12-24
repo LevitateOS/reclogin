@@ -674,12 +674,12 @@ impl Daemon {
         }
         let _ = self.greeter.send(&ToGreeter::Quit, &[]);
         let _ = self.greeter.flush();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_millis(300);
         while Instant::now() < deadline {
             if let Ok(Some(_)) = self.greeter.child.try_wait() {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(5));
         }
         log(WHO, "the greeter did not quit; stopping it");
         let _ = self.greeter.child.kill();

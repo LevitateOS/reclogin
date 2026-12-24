@@ -52,25 +52,36 @@ impl Display {
     /// (its driver still loading at boot), look again every second for up
     /// to 30 seconds.
     pub fn open_waiting() -> Result<Display> {
-        for waited in 0..=APPEAR_WITHIN {
+        let start = std::time::Instant::now();
+        let deadline = start + Duration::from_secs(APPEAR_WITHIN as u64);
+        let mut backoff_ms = 10u64;
+        let mut warned = false;
+        loop {
             match Display::find() {
                 Ok(display) => {
-                    if waited > 0 {
+                    if warned {
                         log(
                             "reclogind",
-                            format_args!("{} appeared after {waited} s", display.path),
+                            format_args!(
+                                "{} appeared after {:.2} s",
+                                display.path,
+                                start.elapsed().as_secs_f32()
+                            ),
                         );
                     }
                     return Ok(display);
                 }
-                Err(Missing::NoDevice) if waited < APPEAR_WITHIN => {
-                    if waited == 0 {
+                Err(Missing::NoDevice) if std::time::Instant::now() < deadline => {
+                    if !warned {
+                        warned = true;
                         log(
                             "reclogind",
                             "no display device yet; waiting up to 30 seconds for one",
                         );
                     }
-                    std::thread::sleep(Duration::from_secs(1));
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    std::thread::sleep(Duration::from_millis(backoff_ms).min(left));
+                    backoff_ms = (backoff_ms * 2).min(100);
                 }
                 Err(Missing::NoDevice) => {
                     bail!("no display device (/dev/dri/card*) within {APPEAR_WITHIN} seconds")
@@ -78,7 +89,6 @@ impl Display {
                 Err(Missing::Unusable(why)) => bail!("no usable display device: {why}"),
             }
         }
-        unreachable!("the last pass returns")
     }
 
     /// The first `/dev/dri/card*` that can set modes, preferring one with a

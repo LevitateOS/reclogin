@@ -26,7 +26,7 @@ error_logger="logger -t reclogind -p daemon.err"
 # waits up to 15 seconds for a login being set up to close, and gives the
 # console back. A running desktop is not ended: its session worker outlives
 # reclogind.
-retry="TERM/30/KILL/5"
+retry="TERM/5/KILL/1"
 
 depend() {
 	need elogind dbus

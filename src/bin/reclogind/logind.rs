@@ -58,7 +58,7 @@ pub const SOCKET_FD: i32 = 3;
 const HELPER_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// How long start-up waits for the helper's first report.
-const FIRST_REPORT: Duration = Duration::from_secs(2);
+const FIRST_REPORT: Duration = Duration::from_millis(150);
 /// A helper that lived this long starts its next back-off from the least.
 const LIVED_WELL: Duration = Duration::from_secs(60);
 const BACK_OFF_LEAST: Duration = Duration::from_secs(1);
@@ -497,9 +497,20 @@ impl Service {
             .is_some_and(|h| !matches!(h.child.try_wait(), Ok(None)))
     }
 
-    /// reclogind is stopping.
+    /// reclogind is stopping: ask the helper to exit cleanly, wait up to
+    /// 150 ms in 5 ms steps, then force-kill.
     pub fn stop(&mut self) {
         if let Some(mut helper) = self.helper.take() {
+            unsafe {
+                libc::kill(helper.child.id() as libc::pid_t, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_millis(150);
+            while Instant::now() < deadline {
+                if !matches!(helper.child.try_wait(), Ok(None)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let _ = helper.child.kill();
             let _ = helper.child.wait();
         }
