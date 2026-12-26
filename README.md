@@ -132,7 +132,8 @@ systemd's `system-auth`, plus the optional wallet modules SDDM's file had;
 on AcornOS linux-pam's own `login` (the `base-*` files, whose `base-session`
 is expected to carry `pam_elogind`), plus an explicit
 `-session optional pam_elogind.so` after it, which does nothing when
-`base-session` already registered the session. The libpam functions are declared by hand
+`base-session` already registered the session, and `pam_loginuid` before it
+(Alpine's files have none), so that audit records name the person. The libpam functions are declared by hand
 (`src/bin/reclogind/pam.rs`) so the crate compiles without libpam's
 development files.
 
@@ -1018,8 +1019,8 @@ unconfined and cannot skip it. `--no-sandbox` turns off the items marked *.
 | File | For |
 |---|---|
 | `dist/systemd/reclogin.service` | LevitateOS. After `systemd-logind`, `dbus`, `systemd-user-sessions`; conflicts with `getty@tty7`; `Alias=display-manager.service`. `Restart=on-failure` but not after status 2 or 3, at most three starts a minute; `KillMode=mixed` so only reclogind gets SIGTERM; `TimeoutStopSec=30` (the stop takes up to fifteen seconds plus the greeter's two); output and errors to the journal; `ExecStopPost` runs `reclogind --reset-console 7`. |
-| `dist/openrc/reclogin` | AcornOS. Needs `elogind` and `dbus`, provides `display-manager`. Starts the wrapper `/usr/libexec/reclogin/reclogind-run` in the foreground, backgrounded and tracked by OpenRC (pid file), never respawned: supervise-daemon cannot leave out a respawn for one exit status. Output to syslog through `logger`. `retry="TERM/30/KILL/5"`. `stop_post` kills a reclogind left behind by a killed wrapper (by the pid the wrapper wrote, never by name) and runs `reclogind --reset-console 7`. |
-| `dist/openrc/reclogind-run` | AcornOS, installed as `/usr/libexec/reclogin/reclogind-run` (mode 0755). OpenRC runs `stop_post` only on a requested stop; the wrapper runs reclogind, passes SIGTERM, SIGINT and SIGHUP on, and after reclogind ended for whatever reason runs `reclogind --reset-console 7` and exits with reclogind's status. Writes reclogind's pid to `/run/reclogin/reclogind.pid`. |
+| `dist/openrc/reclogin` | AcornOS. Needs `elogind` and `dbus`, provides `display-manager`. Starts the wrapper `/usr/libexec/reclogin/reclogind-run` in the foreground, backgrounded and tracked by OpenRC (pid file). The wrapper restarts a crashed reclogind, not supervise-daemon, which cannot leave out a respawn for one exit status. Output to syslog through `logger`. `retry="TERM/30/KILL/5"`. `stop_post` kills a reclogind left behind by a killed wrapper (by the pid the wrapper wrote, never by name) and runs `reclogind --reset-console 7`. |
+| `dist/openrc/reclogind-run` | AcornOS, installed as `/usr/libexec/reclogin/reclogind-run` (mode 0755). OpenRC runs `stop_post` only on a requested stop; the wrapper runs reclogind, passes SIGTERM, SIGINT and SIGHUP on, and after reclogind ended for whatever reason runs `reclogind --reset-console 7`. It then starts a failed reclogind again after a second, as the systemd unit does: not after status 0, 2 or 3 or once one of those signals has come, and at most three starts a minute. Otherwise it exits with reclogind's status. Writes reclogind's pid and start time to `/run/reclogin/reclogind.pid`. |
 | `dist/sysusers/reclogin.conf` | The account `reclogin`: a system account, no shell, home `/`, no extra groups. The guest account and group (see "The guest"). |
 | `dist/guest/` | The guest's other installed files (see "The guest"). |
 | `dist/reclogin.conf` | The default `/etc/reclogin.conf`: every key, commented out. |

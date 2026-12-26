@@ -2,17 +2,19 @@
 # reclogin: the login screen, on console 7 (AcornOS, OpenRC).
 #
 # Text logins stay on consoles 1 to 6 (inittab). reclogind runs in the
-# foreground; OpenRC starts it in the background, records its pid and
-# reports it as crashed if it dies. It is not respawned: reclogind restarts
-# a crashed greeter itself, and after three failures within a minute it
-# exits with status 3 and must stay stopped so the machine stays on its text
-# logins. supervise-daemon cannot leave out a respawn for one exit status,
-# so it is not used. No connected screen is not a failure: reclogind stays
-# running and waits for one.
+# foreground. No connected screen is not a failure: reclogind stays running
+# and waits for one.
 #
-# OpenRC starts the wrapper reclogind-run, not reclogind itself: OpenRC runs
-# stop_post only on a requested stop, and the wrapper gives console 7 back
-# however reclogind ended. It passes SIGTERM, SIGINT and SIGHUP on.
+# OpenRC starts the wrapper reclogind-run in the background, not reclogind
+# itself, records the wrapper's pid and reports the service as crashed when
+# the wrapper has ended by itself. The wrapper gives console 7 back however
+# reclogind ended (OpenRC runs stop_post only on a requested stop), passes
+# SIGTERM, SIGINT and SIGHUP on, and starts a crashed reclogind again, at
+# most three starts within a minute, as reclogin.service does. Not after
+# status 3: reclogind restarts a crashed greeter itself, and after three
+# failures within a minute it exits with that status and must stay stopped so
+# the machine stays on its text logins. supervise-daemon cannot leave out a
+# respawn for one exit status, so the wrapper does it.
 
 description="reclogin login screen"
 

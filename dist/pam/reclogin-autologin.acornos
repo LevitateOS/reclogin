@@ -14,5 +14,6 @@
 auth      required   pam_permit.so
 account   include    base-account
 password  required   pam_deny.so
+session   optional   pam_loginuid.so
 session   include    base-session
 -session  optional   pam_elogind.so

@@ -8,21 +8,29 @@
 # off. This wrapper runs reclogind, passes SIGTERM, SIGINT and SIGHUP on to
 # it (also one that comes while reclogind is being started), and after it
 # has ended, for whatever reason, gives console 7 back
-# (`reclogind --reset-console 7` does nothing when reclogind already did)
-# and exits with reclogind's status, so that status 3 (gave up) still shows.
+# (`reclogind --reset-console 7` does nothing when reclogind already did).
+#
+# Then it does what reclogin.service has systemd do: a reclogind that failed
+# is started again after a second, with at most three starts within a minute.
+# Not after status 0 (stopped), 2 (bad arguments) or 3 (gave up after three
+# greeter failures), and not once one of those signals has come. Otherwise it
+# exits with reclogind's status, so that status 3 still shows.
 
 RECLOGIND=/usr/bin/reclogind
 PIDFILE=/run/reclogin/reclogind.pid
+# StartLimitBurst and StartLimitIntervalSec of reclogin.service.
+START_LIMIT=3
+START_INTERVAL=60
 
-# The traps first: a signal that comes while reclogind is being started is
-# remembered and passed on as soon as its pid is known.
+# The traps first. A signal is remembered (nothing is started again after
+# one) and passed on to what runs now, reclogind or the pause's sleep; one
+# that comes while that is being started, as soon as its pid is known.
 pid=
-pending=
+stopping=
 pass_on() {
+	stopping=$1
 	if [ -n "$pid" ]; then
 		kill -"$1" "$pid" 2>/dev/null
-	else
-		pending=$1
 	fi
 }
 trap 'pass_on TERM' TERM
@@ -39,27 +47,72 @@ start_time() {
 	echo "${20}"
 }
 
-"$RECLOGIND" "$@" &
-pid=$!
+# Wait for the child $1 to end; its exit status is in $status.
+wait_for() {
+	pid=$1
+	if [ -n "$stopping" ]; then
+		kill -"$stopping" "$pid" 2>/dev/null
+	fi
+	# `wait` returns early (above 128) when a trapped signal arrives; wait
+	# again while the child exists (a process that has exited but is not yet
+	# waited for still answers kill -0, so its real status is collected by
+	# the next wait).
+	while :; do
+		wait "$pid"
+		status=$?
+		kill -0 "$pid" 2>/dev/null || break
+	done
+	pid=
+}
+
+# Whether reclogind was started fewer than START_LIMIT times in the last
+# START_INTERVAL seconds. $starts holds the times, in seconds since boot: the
+# clock may be set meanwhile.
+may_start() {
+	now=$(cut -d. -f1 /proc/uptime)
+	recent=
+	count=0
+	for time in $starts; do
+		if [ $((now - time)) -lt "$START_INTERVAL" ]; then
+			recent="$recent $time"
+			count=$((count + 1))
+		fi
+	done
+	starts=$recent
+	[ "$count" -lt "$START_LIMIT" ]
+}
+
 mkdir -p /run/reclogin
-# The pid and its start time: stop_post kills only that very process.
-echo "$pid $(start_time "$pid")" > "$PIDFILE"
-if [ -n "$pending" ]; then
-	kill -"$pending" "$pid" 2>/dev/null
-fi
-
-# `wait` returns early (above 128) when a trapped signal arrives; wait again
-# while reclogind exists (a process that has exited but is not yet waited for
-# still answers kill -0, so its real status is collected by the next wait).
+starts=
 while :; do
-	wait "$pid"
-	status=$?
-	kill -0 "$pid" 2>/dev/null || break
-done
+	starts="$starts $(cut -d. -f1 /proc/uptime)"
+	"$RECLOGIND" "$@" &
+	child=$!
+	# The pid and its start time: stop_post kills only that very process.
+	echo "$child $(start_time "$child")" > "$PIDFILE"
+	wait_for "$child"
+	ended=$status
+	rm -f "$PIDFILE"
+	# Clean exit (0) already restored console 7 in reclogind::give_back().
+	if [ "$ended" -ne 0 ]; then
+		"$RECLOGIND" --reset-console 7 || true
+	fi
 
-rm -f "$PIDFILE"
-# Clean exit (0) already restored console 7 in reclogind::give_back().
-if [ "$status" -ne 0 ]; then
-	"$RECLOGIND" --reset-console 7 || true
-fi
-exit "$status"
+	case "$ended" in
+	0 | 2 | 3) break ;;
+	esac
+	if [ -n "$stopping" ]; then
+		break
+	fi
+	if ! may_start; then
+		echo "reclogind-run: reclogind ended with status $ended; started $START_LIMIT times within $START_INTERVAL seconds, not starting it again" >&2
+		break
+	fi
+	echo "reclogind-run: reclogind ended with status $ended; starting it again" >&2
+	sleep 1 &
+	wait_for "$!"
+	if [ -n "$stopping" ]; then
+		break
+	fi
+done
+exit "$ended"

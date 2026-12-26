@@ -12,8 +12,17 @@
 # registered even where base-session does not carry it. Where it does, the
 # second call does nothing: pam_elogind leaves a process that is already in
 # a session alone.
+#
+# pam_loginuid sets the audit login uid, which Alpine's base files do not;
+# without it the audit rules that ask for one (auid) match nothing. Before
+# base-session, so that what that starts (pam_openrc's user services) has it
+# too. Optional: a reclogind restarted from a person's session has that
+# person's login uid, and the audit rules' --loginuid-immutable then refuses
+# a new one. The login goes on, and is recorded under the inherited one until
+# the machine restarts.
 auth      include    base-auth
 account   include    base-account
 password  include    base-password
+session   optional   pam_loginuid.so
 session   include    base-session
 -session  optional   pam_elogind.so
