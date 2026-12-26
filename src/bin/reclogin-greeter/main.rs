@@ -339,6 +339,11 @@ impl Greeter {
                     events: libc::POLLIN,
                     revents: 0,
                 });
+                fds.push(libc::pollfd {
+                    fd: self.input.arrivals_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
             }
             let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
             if n < 0 {
@@ -356,6 +361,9 @@ impl Greeter {
             }
             if fds[1].revents != 0 {
                 self.screen.on_readable();
+            }
+            if fds.len() > 3 && fds[3].revents != 0 {
+                self.input.add_new();
             }
             if fds.len() > 2 && fds[2].revents != 0 {
                 for happening in self.input.read() {

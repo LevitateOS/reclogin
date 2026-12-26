@@ -3,13 +3,13 @@
 //!
 //! libinput runs on its path back-end: the greeter lists `/dev/input/event*`
 //! (listing needs no rights) and adds each one; libinput's open requests go
-//! to reclogind as `OpenDevice`. Devices plugged in later are not picked up
-//! yet. The devices are opened read-only, so the keyboard lights (Caps Lock)
+//! to reclogind as `OpenDevice`. A device that comes later is taken when its
+//! node appears (`Arrivals`). The devices are opened read-only, so the keyboard lights (Caps Lock)
 //! are not switched.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -200,6 +200,38 @@ pub struct Input {
     /// The nodes in /dev/input already tried, in use or not: the others are
     /// new, such as a Bluetooth keyboard that connected after the start.
     known: HashSet<String>,
+    /// None when the kernel gives no word: the look every few seconds is left.
+    arrivals: Option<Arrivals>,
+}
+
+/// The kernel's word that a node came to /dev/input. A Bluetooth keyboard
+/// connects when a key is pressed, so the person is typing by then: waiting
+/// for the next look at the folder would lose what they type.
+struct Arrivals(OwnedFd);
+
+impl Arrivals {
+    fn new() -> std::io::Result<Arrivals> {
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let events = libc::IN_CREATE | libc::IN_MOVED_TO;
+        let folder = c"/dev/input";
+        if unsafe { libc::inotify_add_watch(fd.as_raw_fd(), folder.as_ptr(), events) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Arrivals(fd))
+    }
+
+    /// Take every waiting word; which node it was is not read, `add_new`
+    /// looks for itself.
+    fn drain(&self) {
+        let mut words = [0u8; 4096];
+        while unsafe { libc::read(self.0.as_raw_fd(), words.as_mut_ptr().cast(), words.len()) } > 0
+        {
+        }
+    }
 }
 
 /// The event nodes in /dev/input, sorted.
@@ -223,6 +255,10 @@ impl Input {
     ) -> Result<Input> {
         let keyboard = Keyboard::new(layout)?;
         let mut libinput = Libinput::new_from_path(Opener(link));
+        // Before the first look, so that nothing comes in between unseen.
+        let arrivals = Arrivals::new()
+            .inspect_err(|e| log(WHO, format_args!("watching /dev/input: {e}")))
+            .ok();
         let paths = event_nodes()?;
         let mut added = 0;
         for path in &paths {
@@ -244,6 +280,7 @@ impl Input {
             touch: None,
             layout_serial: 0,
             known: paths.into_iter().collect(),
+            arrivals,
         })
     }
 
@@ -252,6 +289,9 @@ impl Input {
     /// plugged in at any time. A node that went is forgotten, so that one that
     /// comes back under its name is taken again.
     pub fn add_new(&mut self) {
+        if let Some(arrivals) = &self.arrivals {
+            arrivals.drain();
+        }
         let Ok(paths) = event_nodes() else {
             return;
         };
@@ -296,6 +336,12 @@ impl Input {
 
     pub fn fd(&self) -> RawFd {
         self.libinput.as_raw_fd()
+    }
+
+    /// Readable when a node came to /dev/input: time for `add_new`. -1, which
+    /// poll passes over, when there is no such word.
+    pub fn arrivals_fd(&self) -> RawFd {
+        self.arrivals.as_ref().map_or(-1, |a| a.0.as_raw_fd())
     }
 
     pub fn set_layout(&mut self, layout: &Layout) {
