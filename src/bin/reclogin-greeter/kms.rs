@@ -9,9 +9,20 @@
 //! The kernel reports a plugged or removed screen by a uevent on a netlink
 //! socket, which the greeter cannot open (its lock-down refuses every new
 //! socket), and not on the display handle (that carries only page-flip
-//! events). So [`Screen::rescan`] asks the kernel for the connectors again,
-//! without probing the hardware (`force` false: the kernel's own hotplug
-//! handling keeps that state), every few seconds.
+//! events). So [`Screen::rescan`] asks the kernel for the connectors again
+//! every few seconds, without probing the hardware: the kernel's own hotplug
+//! handling keeps whether each one is connected. It does not keep the list of
+//! modes while we are the display's master, so a connector is probed when
+//! something about it is new: it has no screen of ours yet, its screen had
+//! gone, or its EDID (the monitor's description of itself) changed. Such a
+//! screen gets its mode and buffers anew. A connector that could not be used
+//! is left alone until it was unplugged or its EDID changed.
+//!
+//! A screen is connected when its connector says so; one that is connected
+//! and takes no mode is a failure ([`Screen::rescan`] returns an error). No
+//! connected screen at all is not: at the start it is [`NoScreen`], and later
+//! the screens are kept, marked lost, until one is back or `watch.rs` ends
+//! the greeter so that reclogind waits for one.
 //!
 //! Power: the connector's `DPMS` property (the legacy property every driver
 //! keeps, atomic ones too) is set to Off and back to On. A connector without
@@ -20,6 +31,7 @@
 
 use std::fs::File;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use drm::buffer::{Buffer, DrmFourcc};
@@ -36,6 +48,19 @@ const CURSOR_SIZE: u32 = 64;
 /// `DRM_MODE_DPMS_ON` and `DRM_MODE_DPMS_OFF`.
 const DPMS_ON: u64 = 0;
 const DPMS_OFF: u64 = 3;
+
+/// No connector has a screen: the exit status says so
+/// (`GREETER_EXIT_NO_SCREEN`), and reclogind waits for one.
+#[derive(Debug)]
+pub struct NoScreen;
+
+impl std::fmt::Display for NoScreen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no connected screen")
+    }
+}
+
+impl std::error::Error for NoScreen {}
 
 pub struct Card(File);
 
@@ -79,6 +104,44 @@ struct Output {
     dpms: Option<property::Handle>,
     /// What the buffer on the screen holds while this is not the primary.
     drawn: Option<Drawn>,
+    /// The monitor this was set up for.
+    edid: Edid,
+    /// No screen at all was connected at a scan since this was set up: it is
+    /// set up anew when its connector has a screen again.
+    lost: bool,
+}
+
+/// A connector's `EDID` property: the blob's id and its bytes.
+struct Edid {
+    blob: u64,
+    bytes: Option<Vec<u8>>,
+}
+
+impl Edid {
+    fn read(card: &Card, connector: connector::Handle) -> Edid {
+        let blob = find_property(card, connector, b"EDID").map_or(0, |(_, value)| value);
+        Edid {
+            blob,
+            bytes: (blob != 0)
+                .then(|| card.get_property_blob(blob).ok())
+                .flatten(),
+        }
+    }
+
+    /// Whether another monitor's description is there now. The kernel makes a
+    /// new blob at every probe, so a new id with the same bytes is not one.
+    fn changed(&mut self, card: &Card, connector: connector::Handle) -> bool {
+        match find_property(card, connector, b"EDID") {
+            Some((_, blob)) if blob != self.blob => {}
+            _ => return false,
+        }
+        let now = Edid::read(card, connector);
+        if now.bytes != self.bytes {
+            return true;
+        }
+        self.blob = now.blob;
+        false
+    }
 }
 
 impl Output {
@@ -109,6 +172,10 @@ pub struct Changes {
     pub primary: bool,
     /// A secondary screen came or went (or the primary changed).
     pub others: bool,
+    /// A screen was brought up.
+    pub appeared: bool,
+    /// No screen is connected at all, since this moment.
+    pub gone: Option<Instant>,
 }
 
 pub struct Screen {
@@ -117,6 +184,10 @@ pub struct Screen {
     primary: usize,
     /// The screens are switched off (idle).
     asleep: bool,
+    /// Connected connectors that could not be used.
+    failed: Vec<(connector::Handle, Edid)>,
+    /// Since when no screen is connected.
+    gone_since: Option<Instant>,
 }
 
 impl Screen {
@@ -126,66 +197,110 @@ impl Screen {
             outputs: Vec::new(),
             primary: 0,
             asleep: false,
+            failed: Vec::new(),
+            gone_since: None,
         };
         // Probed: the kernel may not know yet, or no longer, what is plugged in.
-        screen.rescan(true)?;
-        if screen.outputs.is_empty() {
-            bail!("no connected screen");
+        if screen.rescan(true)?.gone.is_some() {
+            return Err(NoScreen.into());
         }
         Ok(screen)
     }
 
+    /// Whether no connected screen could be used (after a failed scan).
+    pub fn unusable(&self) -> bool {
+        self.outputs.is_empty()
+    }
+
     /// Look at the connectors again: bring up screens that appeared, let go
-    /// of those that went, and choose the primary again. `force` probes the
-    /// hardware (at start); later scans only read what the kernel knows.
+    /// of those that went, and choose the primary again. `force` probes every
+    /// connector (at start); later scans probe only where something is new.
     /// When no screen is connected any more the last ones are kept (there
-    /// is nothing to move the login to).
+    /// is nothing to move the login to). An error with [`Screen::unusable`]
+    /// means a screen is connected and none could be set up.
     pub fn rescan(&mut self, force: bool) -> Result<Changes> {
         let resources = self
             .card
             .resource_handles()
             .context("reading the display's resources")?;
-        let mut connected = Vec::new();
+        let mut connected = false;
+        // The connectors whose screens stay as they are, and those to bring up.
+        let mut staying = Vec::new();
+        let mut fresh = Vec::new();
         for (order, handle) in resources.connectors().iter().enumerate() {
-            let Ok(info) = self.card.get_connector(*handle, force) else {
+            let handle = *handle;
+            let Ok(mut info) = self.card.get_connector(handle, force) else {
                 continue;
             };
-            if info.state() == connector::State::Connected && !info.modes().is_empty() {
-                connected.push((order, info));
+            if info.state() != connector::State::Connected {
+                self.failed.retain(|(c, _)| *c != handle);
+                continue;
             }
+            if let Some(o) = self.outputs.iter_mut().find(|o| o.connector == handle) {
+                if !o.lost && !o.edid.changed(&self.card, handle) {
+                    connected = true;
+                    staying.push(handle);
+                    continue;
+                }
+            } else if let Some(i) = self.failed.iter().position(|(c, _)| *c == handle) {
+                if !self.failed[i].1.changed(&self.card, handle) {
+                    connected = true;
+                    continue;
+                }
+                self.failed.remove(i);
+            }
+            if !force {
+                match self.card.get_connector(handle, true) {
+                    Ok(probed) if probed.state() == connector::State::Connected => info = probed,
+                    _ => continue,
+                }
+            }
+            connected = true;
+            fresh.push((order, info));
         }
-        if connected.is_empty() {
-            return Ok(Changes::default());
+        if !connected {
+            for o in &mut self.outputs {
+                o.lost = true;
+            }
+            return Ok(Changes {
+                gone: Some(*self.gone_since.get_or_insert_with(Instant::now)),
+                ..Changes::default()
+            });
         }
+        self.gone_since = None;
         let before: Vec<connector::Handle> = self.outputs.iter().map(|o| o.connector).collect();
         let old_primary = self.outputs.get(self.primary).map(|o| o.connector);
 
-        // Let go of what is gone.
+        // Let go of what is gone, and of what is set up anew.
         let mut kept = Vec::new();
         for output in std::mem::take(&mut self.outputs) {
-            if connected
-                .iter()
-                .any(|(_, i)| i.handle() == output.connector)
-            {
+            if staying.contains(&output.connector) {
                 kept.push(output);
             } else {
-                log(WHO, format_args!("screen {:?} removed", output.interface));
+                if !fresh.iter().any(|(_, i)| i.handle() == output.connector) {
+                    log(WHO, format_args!("screen {:?} removed", output.interface));
+                }
                 self.release(output);
             }
         }
         self.outputs = kept;
 
         // Bring up what is new.
-        for (order, info) in &connected {
-            if self.outputs.iter().any(|o| o.connector == info.handle()) {
-                continue;
-            }
+        let mut brought_up = Vec::new();
+        for (order, info) in &fresh {
             match self.bring_up(&resources, info, *order) {
-                Ok(output) => self.outputs.push(output),
-                Err(e) => log(
-                    WHO,
-                    format_args!("screen {:?} not used: {e:#}", info.interface()),
-                ),
+                Ok(output) => {
+                    brought_up.push(output.connector);
+                    self.outputs.push(output);
+                }
+                Err(e) => {
+                    log(
+                        WHO,
+                        format_args!("screen {:?} not used: {e:#}", info.interface()),
+                    );
+                    self.failed
+                        .push((info.handle(), Edid::read(&self.card, info.handle())));
+                }
             }
         }
         if self.outputs.is_empty() {
@@ -196,7 +311,8 @@ impl Screen {
         // The primary: the first built-in panel, else the first in order.
         let primary = self.outputs.iter().position(Output::internal).unwrap_or(0);
         let new_primary = self.outputs[primary].connector;
-        let primary_changed = old_primary != Some(new_primary);
+        // Set up anew on the same connector it may have another size.
+        let primary_changed = old_primary != Some(new_primary) || brought_up.contains(&new_primary);
         if primary_changed {
             // The old primary (if it is still here) no longer shows the
             // pointer; the new one starts clean.
@@ -227,9 +343,12 @@ impl Screen {
         let mut sorted_after = after;
         sorted_before.sort_by_key(|h| u32::from(*h));
         sorted_after.sort_by_key(|h| u32::from(*h));
+        let appeared = !brought_up.is_empty();
         Ok(Changes {
             primary: primary_changed,
-            others: primary_changed || sorted_before != sorted_after,
+            others: primary_changed || appeared || sorted_before != sorted_after,
+            appeared,
+            gone: None,
         })
     }
 
@@ -295,7 +414,7 @@ impl Screen {
             })
         };
         let targets = [make()?, make()?];
-        let dpms = dpms_property(card, info.handle());
+        let dpms = find_property(card, info.handle(), b"DPMS").map(|(handle, _)| handle);
         log(
             WHO,
             format_args!(
@@ -325,6 +444,8 @@ impl Screen {
             cursor_tried: false,
             dpms,
             drawn: None,
+            edid: Edid::read(card, info.handle()),
+            lost: false,
         })
     }
 
@@ -345,6 +466,8 @@ impl Screen {
     /// The display left: forget flips that will never complete, and set the
     /// modes again on the next frames.
     pub fn pause(&mut self) {
+        // Time without a screen is counted anew when the display is back.
+        self.gone_since = None;
         for o in &mut self.outputs {
             o.flipping = false;
             o.shown = false;
@@ -356,6 +479,11 @@ impl Screen {
     /// frame.
     pub fn set_power(&mut self, on: bool) {
         self.asleep = !on;
+        // Waking starts the time without a screen anew: a monitor may say it
+        // is unplugged while it gets no signal.
+        if on {
+            self.gone_since = None;
+        }
         let card = &self.card;
         for o in &mut self.outputs {
             o.flipping = false;
@@ -375,8 +503,17 @@ impl Screen {
         }
     }
 
-    /// Show `frame` (the size of the primary screen).
+    /// Show `frame` (the size of the primary screen). A screen that is not
+    /// connected is still driven (that may be what brings it back), and what
+    /// fails on it is no failure.
     pub fn present(&mut self, frame: &Pixmap) -> Result<()> {
+        match self.put(frame) {
+            Err(_) if self.outputs[self.primary].lost => Ok(()),
+            result => result,
+        }
+    }
+
+    fn put(&mut self, frame: &Pixmap) -> Result<()> {
         let card = &self.card;
         let o = &mut self.outputs[self.primary];
         let back = 1 - o.front;
@@ -558,14 +695,23 @@ fn hide_cursor(card: &Card, o: &mut Output) {
     o.cursor_tried = false;
 }
 
-/// The connector's `DPMS` property, if it has one.
-fn dpms_property(card: &Card, connector: connector::Handle) -> Option<property::Handle> {
+/// The connector's property `name` and its value, if it has it. Reading it
+/// does not probe the connector.
+fn find_property(
+    card: &Card,
+    connector: connector::Handle,
+    name: &[u8],
+) -> Option<(property::Handle, u64)> {
     let set = card.get_properties(connector).ok()?;
-    let (handles, _) = set.as_props_and_values();
-    handles.iter().copied().find(|h| {
-        card.get_property(*h)
-            .is_ok_and(|info| info.name().to_bytes() == b"DPMS")
-    })
+    let (handles, values) = set.as_props_and_values();
+    handles
+        .iter()
+        .copied()
+        .zip(values.iter().copied())
+        .find(|(h, _)| {
+            card.get_property(*h)
+                .is_ok_and(|info| info.name().to_bytes() == name)
+        })
 }
 
 /// Copy `frame` (opaque RGBA, `size`) into a screen buffer as XRGB8888.

@@ -6,9 +6,14 @@
 //!   unreachable socket) counts the same way.
 //! - A greeter that has its display and state but is not `ready` within a
 //!   minute, or once ready stops answering pings, is hung and counted the
-//!   same way (`greeter.rs`). One that cannot set a mode says so in its exit
-//!   status (`GREETER_EXIT_NO_MODE`), which the log names. A message
-//!   reclogind cannot encode is its own fault and never counted.
+//!   same way (`greeter.rs`). One that cannot set a mode on a connected
+//!   screen says so in its exit status (`GREETER_EXIT_NO_MODE`), which the
+//!   log names. A message reclogind cannot encode is its own fault and never
+//!   counted.
+//! - No connected screen is not a failure: a greeter that goes for that
+//!   (`GREETER_EXIT_NO_SCREEN`, or `GREETER_EXIT_NO_MODE` with the screen
+//!   unplugged meanwhile) is not counted, and reclogind waits for a screen
+//!   (`waiting.rs`).
 //! - Three such failures within sixty seconds: reclogind gives up. It says
 //!   why in the system log and on standard error, gives the display up,
 //!   restores the console, writes one line on console 1, shows console 1
@@ -44,7 +49,7 @@ use std::time::{Duration, Instant};
 
 use reclogin::config::Config;
 use reclogin::log;
-use reclogin::protocol::{ToGreeter, GREETER_EXIT_NO_MODE, VERSION};
+use reclogin::protocol::{ToGreeter, GREETER_EXIT_NO_MODE, GREETER_EXIT_NO_SCREEN, VERSION};
 
 use crate::console::{self, Console};
 use crate::display::Display;
@@ -58,8 +63,10 @@ pub const GAVE_UP: u8 = 3;
 /// Failures within [`WINDOW`] that make reclogind give up.
 const FAILURES: usize = 3;
 const WINDOW: Duration = Duration::from_secs(60);
+/// How long a greeter that is going has to exit by itself before it is killed.
+const EXIT_WITHIN: Duration = Duration::from_millis(500);
 /// Where the text login waits after giving up.
-const FALLBACK_CONSOLE: u32 = 1;
+pub(crate) const FALLBACK_CONSOLE: u32 = 1;
 
 /// Starts greeters and counts the ones that fail.
 pub struct Supervisor {
@@ -123,7 +130,7 @@ impl Supervisor {
 
     /// Note one failure. Returns the reason to give up with when it is the
     /// third within a minute.
-    fn record(&mut self, what: &str) -> Option<String> {
+    pub(crate) fn record(&mut self, what: &str) -> Option<String> {
         let now = Instant::now();
         while self
             .failures
@@ -222,24 +229,47 @@ impl Supervisor {
 
 impl Daemon {
     /// The greeter exited, closed its socket or cannot be reached. Unless
-    /// reclogind made it go, that is a failure: start a new one, or give up
-    /// after the third within a minute.
+    /// reclogind made it go, or it went for want of a screen, that is a
+    /// failure: start a new one, or give up after the third within a minute.
     pub(crate) fn greeter_gone(&mut self, what: &str) -> Next {
         if self.supervisor.stopped == Some(self.greeter.child.id()) {
             return Next::Continue;
         }
+        // A greeter's socket closes a moment before its process has exited:
+        // killed at once, its exit status, which says why it went, is lost.
+        let deadline = Instant::now() + EXIT_WITHIN;
+        while matches!(self.greeter.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // Make sure the old one is gone (it may still run with its socket
         // closed) and reaped. Both do nothing to one already reaped.
         let _ = self.greeter.child.kill();
-        let status = match self.greeter.child.wait() {
-            // Its own word that the display took no mode (`kms.rs`).
-            Ok(status) if status.code() == Some(GREETER_EXIT_NO_MODE.into()) => {
+        let waited = self.greeter.child.wait();
+        self.inputs.revoke_all();
+        let code = waited.as_ref().ok().and_then(|status| status.code());
+        // Its own word that a screen took no mode (`kms.rs`).
+        let no_mode = code == Some(GREETER_EXIT_NO_MODE.into());
+        if code == Some(GREETER_EXIT_NO_SCREEN.into()) || (no_mode && !self.display.has_screen()) {
+            // Not a failure. One started while the console was not shown
+            // says so when it gets the display.
+            if self.shown {
+                self.wait_for_screen();
+            }
+            return match self.supervisor.launch_until_up(&self.display, false) {
+                Ok(greeter) => {
+                    self.greeter = greeter;
+                    Next::Continue
+                }
+                Err(reason) => self.give_up(&reason),
+            };
+        }
+        let status = match waited {
+            Ok(status) if no_mode => {
                 format!("{status}: it could not set a mode on {}", self.display.path)
             }
             Ok(status) => status.to_string(),
             Err(e) => format!("not reaped: {e}"),
         };
-        self.inputs.revoke_all();
         let what = format!("{what} ({status})");
         if let Some(reason) = self.supervisor.record(&what) {
             self.give_up(&reason);
@@ -373,7 +403,7 @@ static OWN: AtomicU32 = AtomicU32::new(0);
 /// Record how to give the console back: its descriptor, `/dev/tty0`'s, the
 /// keyboard mode to restore, the console to show and our own console (the
 /// console to show is only switched to while ours is the one shown). Called by
-/// `Console::take` before it changes anything.
+/// `Console::hold` before it changes anything.
 pub fn arm_last_resort(tty: RawFd, tty0: RawFd, keyboard_mode: libc::c_int, show: u32, own: u32) {
     OWN.store(own, Ordering::SeqCst);
     TTY.store(tty, Ordering::SeqCst);

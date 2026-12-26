@@ -867,15 +867,26 @@ screen shows the run's background picture with the mark, the OS name and "Log in
 other screen.", drawn once for a screen and redrawn only when the brand's
 name or that screen's size differs from what it shows. Each screen is
 scaled by itself from the 1920x1080 design. **A plugged or removed screen is
-noticed by looking at the connectors again every three seconds**
-(`Screen::rescan`, `get_connector` without probing the hardware, so it reads
-what the kernel's own hotplug handling keeps): the kernel announces it by a
-uevent on a netlink socket, which the greeter's lock-down refuses to open
-(no new sockets), and the display handle carries only page-flip events.
-When the primary goes, the login moves to the next screen (the frame, the
-pointer's box and the drawn login follow its size) and the former primary
-shows the other-screen picture. When the last screen goes the old state is
-kept. Screens found while the screens are off are drawn when they wake.
+noticed by looking at the connectors again every three seconds**, also while
+the screens are off (`Screen::rescan`): the kernel announces it by a uevent
+on a netlink socket, which the greeter's lock-down refuses to open (no new
+sockets), and the display handle carries only page-flip events. The look
+does not probe the hardware, so it reads the connection state the kernel's
+own hotplug handling keeps. The list of modes is not refreshed while the
+greeter is the display's master, so a connector is probed
+(`get_connector` with `force`) when it has no screen of the greeter's yet,
+when its screen had gone, or when its EDID changed (another monitor on the
+same port); that screen then gets its mode and buffers anew. A connector
+that could not be used is not tried again until it was unplugged or its EDID
+changed. A connected screen that takes no mode, with no other that works, is
+a failure (exit status 4). When the primary goes, the login moves to the next
+screen (the frame, the pointer's box and the drawn login follow its size) and
+the former primary shows the other-screen picture. When the last screen goes
+the old state is kept, and after ten seconds without any the greeter exits
+with status 5, which is not a failure (see "Starting, restarting, giving
+up"). Not while the screens are off: many monitors say they are unplugged
+when their signal goes off, and only input can wake them; waking starts the
+ten seconds anew. A screen that appears while they are off wakes them.
 
 **Idle.** After `idle_seconds` (from `reclogin.conf`; unset or 0 is never)
 without a key, pointer motion or touch the greeter sets the connector
@@ -883,7 +894,8 @@ property `DPMS` of every screen to Off and stops drawing. Any input sets it
 On again and is not passed to the form (a held key's repeat is dropped as
 well). A connector without a `DPMS` property has its pipeline disabled
 (`set_crtc` with no buffer) instead, and the mode is set again by the next
-frame. After 60 seconds without input a typed password (also a PAM answer
+frame. A screen that is brought up meanwhile wakes them too (see "Several
+monitors"). After 60 seconds without input a typed password (also a PAM answer
 being typed) and a typed user name are cleared, with the line "The password
 was cleared after a minute without input." (and its user-name variants). A
 console switch away and back counts as a fresh idle period.
@@ -911,6 +923,27 @@ keyboard (`state-*-keyboard.json`; `-keyboard-shift.json` with Shift;
 - A greeter replaced while console 7 is not shown gets `hello` only, and the
   display and the state when the console is shown again (it would otherwise
   fail to set the mode and count as a crash).
+- **No connected screen is not a failure** (`waiting.rs`). It is never
+  counted: a greeter that exits with status 5, or with 4 when its card has no
+  connected screen any more. reclogind then waits, without a time limit:
+  display given up, console 7 back in text mode with its keyboard, console 1
+  shown if console 7 was, and a greeter started that has `hello` only. Text
+  logins and SSH go on, stopping the service is as quick as ever, and the log
+  says once "no screen is connected; the login screen waits until one is
+  (text logins go on)". Every two seconds `/sys/class/drm/card*-*/status` is
+  read; once one says `connected`, on any card or port, the card is opened
+  and console 7 taken as at start-up (a user session's console in front stays
+  shown). This holds at start-up (the console and display are not taken at
+  all, and an automatic login is put off until the screen is there, without
+  using up its once-per-boot mark), after a session (console 1 is shown where
+  the login screen would have been) and when the greeter ends while shown.
+  At start-up and after a session another card with a screen is used at once.
+  When no card has a connected screen as far as the kernel knows, the
+  connectors are probed once while looking for a card (one never probed reads
+  as unknown).
+- Before a greeter whose socket closed is killed it has 500 ms to exit by
+  itself: the socket closes a moment before the process has exited, and its
+  exit status says why it went.
 - Three failures within sixty seconds: reclogind gives up. It writes the
   reason to the system log (syslog, facility daemon) and to standard error,
   gives the display up, puts console 7 back in text mode with its keyboard
@@ -956,6 +989,8 @@ keyboard (`state-*-keyboard.json`; `-keyboard-shift.json` with Shift;
   not affected.
 
 Exit statuses: 0 stopped on request, 1 an error, 2 bad arguments, 3 gave up.
+The greeter's: 4 a connected screen took no mode (counted), 5 no screen is
+connected (not counted).
 
 ## The greeter's lock-down
 
@@ -1126,6 +1161,16 @@ Everything of `docs/reclogin-plan.md` after stage 1 except stages 2, 3, 4, 5 and
   when the finger goes down); a touch screen on a monitor other than the
   primary (touch is mapped onto the primary); input devices plugged in after
   start (libinput still lists `/dev/input` once);
+- waiting for a screen, and probing a connector anew after a hotplug ("Several
+  monitors", "Starting, restarting, giving up"), were run on 2026-12-26 on
+  LevitateOS 1.3 in a VM with two virtio cards, with real QEMU hotplug on one:
+  a start without a screen then plugging one in, unplugging and replugging,
+  another monitor on the same port with and without a gap, the wait after ten
+  seconds, a screen on the other card, stopping while waiting, a logout while
+  unplugged, three greeter crashes, a greeter that reports no mode three
+  times, the monitor changed while the screens were off (idle), and an
+  automatic login put off until a screen was there. Not seen: a real cable, a
+  real graphics driver, AcornOS;
 - stage 9 (above) is written and compile-checked, never run: no greeter
   was crashed on purpose, no lock-down item was seen working on either
   kernel, the services were not installed, and the Landlock path list was

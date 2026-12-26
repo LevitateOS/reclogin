@@ -6,6 +6,11 @@
 //!   counts as a greeter failure meanwhile. The firmware's framebuffer is
 //!   only a stand-in until the graphics driver has loaded, which takes that
 //!   device away: it is used when no driver came within five seconds.
+//! - A card with a connected screen is preferred. A connector nobody probed
+//!   yet reads as neither connected nor not, so when no card has one the
+//!   connectors are probed before a card without one is settled for.
+//! - With no screen connected reclogind waits (`waiting.rs`):
+//!   [`screen_plugged_in`] tells when to look at the cards again.
 //! - Opening the device while nobody is its master makes the opener the
 //!   master. When reclogind starts behind a user's console it lets go at
 //!   once ([`Display::give_up_quietly`]), so that a desktop started from that
@@ -147,8 +152,23 @@ impl Display {
         })
     }
 
+    /// Whether a screen is connected, as far as the kernel knows (no probe).
+    pub fn has_screen(&self) -> bool {
+        self.connected(false)
+    }
+
+    fn connected(&self, probe: bool) -> bool {
+        self.resource_handles().is_ok_and(|resources| {
+            resources
+                .connectors()
+                .iter()
+                .filter_map(|c| self.get_connector(*c, probe).ok())
+                .any(|c| c.state() == connector::State::Connected)
+        })
+    }
+
     fn find() -> Result<Display, Missing> {
-        let mut fallback = None;
+        let mut unconnected = Vec::new();
         let mut tried = Vec::new();
         for n in 0..16 {
             let path = format!("/dev/dri/card{n}");
@@ -169,22 +189,22 @@ impl Display {
                 file,
                 path: path.clone(),
             };
-            let Ok(resources) = display.resource_handles() else {
+            if display.resource_handles().is_err() {
                 tried.push(format!("{path}: cannot set modes"));
                 continue;
-            };
-            let connected = resources
-                .connectors()
-                .iter()
-                .filter_map(|c| display.get_connector(*c, false).ok())
-                .any(|c| c.state() == connector::State::Connected);
-            if connected {
+            }
+            if display.has_screen() {
                 return Ok(display);
             }
             tried.push(format!("{path}: no connected screen"));
-            fallback.get_or_insert(display);
+            unconnected.push(display);
         }
-        match fallback {
+        // A connector nobody probed yet reads as unknown, and waiting on it
+        // would never end.
+        if let Some(i) = unconnected.iter().position(|d| d.connected(true)) {
+            return Ok(unconnected.swap_remove(i));
+        }
+        match unconnected.into_iter().next() {
             Some(display) => Ok(display),
             None if tried.is_empty() => Err(Missing::NoDevice),
             None => Err(Missing::Unusable(tried.join("; "))),
@@ -235,4 +255,21 @@ impl Display {
     pub fn give_up_quietly(&self) {
         let _ = self.release_master_lock();
     }
+}
+
+/// Whether the kernel has a screen connected to any card. Reading this neither
+/// probes nor opens a device: opening one nobody holds makes us its master,
+/// and closing the last handle makes the kernel set the console's mode again.
+pub fn screen_plugged_in() -> bool {
+    std::fs::read_dir("/sys/class/drm").is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            // Connectors are `card0-HDMI-A-1` and so on.
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("card")
+                && name.contains('-')
+                && std::fs::read_to_string(entry.path().join("status"))
+                    .is_ok_and(|status| status.trim() == "connected")
+        })
+    })
 }

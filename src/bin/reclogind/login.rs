@@ -55,6 +55,7 @@ use reclogin::log;
 use reclogin::protocol::{Framed, MessageKind, Secret, ToDaemon, ToGreeter, Who};
 use reclogin::wire::Channel;
 
+use crate::supervise::FALLBACK_CONSOLE;
 use crate::worker::{self, FromWorker, SessionRef, ToWorker};
 use crate::{guest, last, session, sessions, users, Daemon, Next, WHO};
 
@@ -115,8 +116,9 @@ pub struct Login {
     /// came back: only from that console is the display taken (`console.rs`,
     /// `Daemon::login_console_wanted`).
     ended_console: Option<u32>,
-    /// The login console was asked for from this ended session's console:
-    /// asked again until it is shown (`Daemon::login_ask_again`).
+    /// The login console (console 1 while waiting for a screen) was asked for
+    /// from this ended session's console: asked again until that console is
+    /// left (`Daemon::login_ask_again`).
     returning: Option<(u32, Instant)>,
     /// Whether `begin {who: guest}` may start a guest, set at start
     /// (`guest::at_start`); refused until then.
@@ -1026,7 +1028,9 @@ impl Daemon {
     /// After a session: a fresh greeter, started through the supervisor
     /// (which counts a greeter that fails to start), and the login console
     /// shown. A greeter started while the console is not yet shown gets the
-    /// display and the state when it is (`Daemon::finish_handshake`).
+    /// display and the state when it is (`Daemon::finish_handshake`). With
+    /// no screen connected reclogind waits for one (`waiting.rs`), and
+    /// console 1 takes the login console's place.
     fn return_to_login(&mut self) -> Next {
         if !self.login.greeter_away {
             return Next::Continue;
@@ -1038,13 +1042,17 @@ impl Daemon {
         // session that just ended is not marked on the new screen.
         self.logind.set_paused(false);
         self.logind.refresh();
+        let screen = self.find_screen();
         let mut shown_now =
-            matches!(vt_state(), Ok(s) if u32::from(s.v_active) == self.console.number);
+            screen && matches!(vt_state(), Ok(s) if u32::from(s.v_active) == self.console.number);
         if shown_now {
             // Reopened once on failure, and checked to be still shown
             // (`console.rs`).
             shown_now = self.take_display_for_greeter().is_some();
             self.shown = shown_now;
+        }
+        if !screen {
+            self.shown = false;
         }
         match self.supervisor.launch_until_up(&self.display, self.shown) {
             Ok(fresh) => self.greeter = fresh,
@@ -1054,6 +1062,18 @@ impl Daemon {
             if let Next::Stop = self.login_after_handshake() {
                 return Next::Stop;
             }
+        }
+        if !screen {
+            // Asked before the console is given back, which leaves ours.
+            let wanted = self.login_console_wanted(ended);
+            self.wait_for_screen();
+            if wanted {
+                if let Err(e) = self.console.switch_to(FALLBACK_CONSOLE) {
+                    log(WHO, format_args!("showing console {FALLBACK_CONSOLE}: {e}"));
+                }
+                self.login.returning = ended.map(|console| (console, Instant::now()));
+            }
+            return Next::Continue;
         }
         // Only a person still on the ended session's console (or on no
         // session at all) is brought to the login screen; anyone who moved
@@ -1132,6 +1152,8 @@ impl Daemon {
     /// The kernel forgets a switch away from a console whose session has not
     /// given it back yet (a session ended from outside, whose desktop still
     /// runs): ask again, for ten seconds, while that console is still shown.
+    /// While waiting for a screen (`waiting.rs`) console 1 is asked for, else
+    /// the login console.
     fn login_ask_again(&mut self) {
         let Some((ended, since)) = self.login.returning else {
             return;
@@ -1141,8 +1163,14 @@ impl Daemon {
             || since.elapsed() >= Duration::from_secs(10)
         {
             self.login.returning = None;
-        } else if let Err(e) = self.console.switch_to(self.console.number) {
-            log(WHO, format_args!("showing the login console again: {e}"));
+            return;
+        }
+        let wanted = match self.waiting {
+            Some(_) => FALLBACK_CONSOLE,
+            None => self.console.number,
+        };
+        if let Err(e) = self.console.switch_to(wanted) {
+            log(WHO, format_args!("showing console {wanted} again: {e}"));
         }
     }
 

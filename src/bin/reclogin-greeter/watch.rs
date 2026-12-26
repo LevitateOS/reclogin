@@ -2,23 +2,33 @@
 //! on-screen keyboard's keys and touch, the other screens, idle (screens off,
 //! a typed password cleared) and noticing a plugged or removed screen. All of
 //! it is `impl Greeter`, kept out of `main.rs`.
+//!
+//! The screens are looked at every few seconds, also while they are off: one
+//! that appears then wakes them. With no screen connected for ten seconds the
+//! greeter ends (`kms::NoScreen`) and reclogind waits for one, but never
+//! while the screens are off: many monitors say they are unplugged when their
+//! signal goes off, and only input can wake them.
 
 use std::time::{Duration, Instant};
 
+use anyhow::Result;
 use reclogin::log;
 use reclogin::protocol::MessageKind;
 use tiny_skia::Pixmap;
 
 use crate::form::{Action, Focus, Key};
 use crate::input::{Happening, TouchPhase};
+use crate::kms::NoScreen;
 use crate::osk::{self, Effect, KeyId};
 use crate::screens::{self, Target};
-use crate::{Greeter, WHO};
+use crate::{Greeter, NoMode, WHO};
 
 /// A typed password or user name is cleared after this long without input.
 const CLEAR_AFTER: Duration = Duration::from_secs(60);
 /// How often the connectors are looked at again.
 const RESCAN_EVERY: Duration = Duration::from_secs(3);
+/// With no screen connected this long, the greeter ends.
+const GONE_AFTER: Duration = Duration::from_secs(10);
 
 pub struct Watch {
     /// The last key, pointer motion, click or touch.
@@ -77,11 +87,9 @@ impl Greeter {
         }
         self.watch.last_input = Instant::now();
         if self.watch.asleep {
-            self.watch.asleep = false;
             self.watch.rescan_at = self.watch.last_input + RESCAN_EVERY;
-            self.screen.set_power(true);
+            self.wake();
             self.input.cancel_repeat();
-            self.dirty = true;
             return None;
         }
         match happening {
@@ -109,6 +117,14 @@ impl Greeter {
             }
             Happening::CapsLock(_) => Some(happening),
         }
+    }
+
+    /// Switch the screens on again: a fresh idle period.
+    fn wake(&mut self) {
+        self.watch.asleep = false;
+        self.watch.last_input = Instant::now();
+        self.screen.set_power(true);
+        self.dirty = true;
     }
 
     /// After a click or touch hit `target`: a touch on a text field opens
@@ -195,15 +211,9 @@ impl Greeter {
         if self.paused {
             return None;
         }
-        if self.watch.asleep {
-            let inputs = self.watch.inputs_at;
-            return Some(match self.typed_something() {
-                true => inputs.min(self.watch.last_input + CLEAR_AFTER),
-                false => inputs,
-            });
-        }
         let mut due = self.watch.rescan_at.min(self.watch.inputs_at);
-        if let Some(n) = self.state.idle_seconds.filter(|n| *n > 0) {
+        let idle_after = self.state.idle_seconds.filter(|n| *n > 0);
+        if let Some(n) = idle_after.filter(|_| !self.watch.asleep) {
             due = due.min(self.watch.last_input + Duration::from_secs(n));
         }
         if self.typed_something() {
@@ -217,10 +227,11 @@ impl Greeter {
     }
 
     /// Idle: switch the screens off after `idle_seconds`, clear what was
-    /// typed after a minute, look at the connectors every few seconds.
-    pub(crate) fn tick(&mut self) {
+    /// typed after a minute, look at the connectors every few seconds. An
+    /// error ends the greeter.
+    pub(crate) fn tick(&mut self) -> Result<()> {
         if self.paused {
-            return;
+            return Ok(());
         }
         let now = Instant::now();
         let idle = now.saturating_duration_since(self.watch.last_input);
@@ -250,25 +261,28 @@ impl Greeter {
             ));
             self.dirty = true;
         }
-        if !self.watch.asleep && now >= self.watch.rescan_at {
-            self.watch.rescan_at = now + RESCAN_EVERY;
-            self.rescan();
-        }
         if now >= self.watch.inputs_at {
             self.watch.inputs_at = now + RESCAN_EVERY;
             self.input.add_new();
         }
+        if now >= self.watch.rescan_at {
+            self.watch.rescan_at = now + RESCAN_EVERY;
+            self.rescan()?;
+        }
+        Ok(())
     }
 
     /// Look at the connectors: a screen plugged in gets the picture, one
     /// removed is let go, and when the primary went the login moves to the
     /// next one (the frame and the pointer's box follow its size).
-    fn rescan(&mut self) {
+    fn rescan(&mut self) -> Result<()> {
         let changes = match self.screen.rescan(false) {
             Ok(changes) => {
                 self.watch.rescan_failed = false;
                 changes
             }
+            // A screen is connected and takes no mode: a failure.
+            Err(e) if self.screen.unusable() => return Err(e.context(NoMode)),
             Err(e) => {
                 if !self.watch.rescan_failed {
                     log(WHO, format_args!("looking at the screens: {e:#}"));
@@ -278,7 +292,7 @@ impl Greeter {
                 // the next frame tells, and reclogind then finds another one.
                 self.screen.pause();
                 self.dirty = true;
-                return;
+                return Ok(());
             }
         };
         if changes.primary {
@@ -293,5 +307,13 @@ impl Greeter {
         if changes.primary || changes.others {
             self.dirty = true;
         }
+        if self.watch.asleep {
+            if changes.appeared {
+                self.wake();
+            }
+        } else if changes.gone.is_some_and(|t| t.elapsed() >= GONE_AFTER) {
+            return Err(NoScreen.into());
+        }
+        Ok(())
     }
 }

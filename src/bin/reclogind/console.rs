@@ -13,6 +13,10 @@
 //! the kernel is asked which console is shown ([`Daemon::console_changed`]);
 //! that answer decides. Before the greeter is resumed, and after the display
 //! was taken, the login console is checked to be the one shown again.
+//!
+//! The console is opened ([`Console::open`]) apart from being held
+//! ([`Console::hold`]): while reclogind waits for a screen (`waiting.rs`) it
+//! is given back, in text mode, and held again once a screen is there.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -74,6 +78,7 @@ pub struct Console {
     /// The console shown before we took ours; shown again at the end.
     pub previous: u32,
     keyboard_mode: libc::c_int,
+    /// Not held: never taken, or given back.
     restored: bool,
 }
 
@@ -87,12 +92,9 @@ fn ioctl_value(fd: &File, request: libc::c_ulong, value: libc::c_int) -> io::Res
 }
 
 impl Console {
-    /// Take console `number`: switch to it (when `switch`), put it in
-    /// graphics mode with the kernel's keyboard handling off, and switch
-    /// consoles by signal. With `switch` false the console shown stays shown
-    /// (it belongs to a running user session); ours is taken without being
-    /// shown, and the kernel tells us when it is (`ACQUIRE_SIGNAL`).
-    pub fn take(number: u32, switch: bool) -> Result<Console> {
+    /// Open console `number` and note which console is shown and the
+    /// keyboard mode. Nothing is changed: that is [`Console::hold`].
+    pub fn open(number: u32) -> Result<Console> {
         if !(1..=63).contains(&number) {
             bail!("console {number} does not exist (1 to 63)");
         }
@@ -117,24 +119,49 @@ impl Console {
         if unsafe { libc::ioctl(tty.as_raw_fd(), KDGKBMODE as _, &mut keyboard_mode) } < 0 {
             return Err(io::Error::last_os_error()).context("reading the console's keyboard mode");
         }
-        let console = Console {
+        Ok(Console {
             tty0,
             tty,
             number,
             previous: u32::from(state.v_active),
             keyboard_mode,
-            restored: false,
-        };
+            restored: true,
+        })
+    }
+
+    /// Take the console: switch to it (when `switch`), put it in graphics
+    /// mode with the kernel's keyboard handling off, and switch consoles by
+    /// signal. With `switch` false the console shown stays shown (it belongs
+    /// to a running user session); ours is taken without being shown, and the
+    /// kernel tells us when it is (`ACQUIRE_SIGNAL`). On failure it is given
+    /// back.
+    pub fn hold(&mut self, switch: bool) -> Result<()> {
+        // The console to show again at the end; when ours is shown already,
+        // the one known from before stays.
+        if let Some(active) = self.active() {
+            if active != self.number || self.previous == 0 {
+                self.previous = active;
+            }
+        }
         // Before anything changes: whatever ends reclogind from here on, the
         // last resort gives the console back (`supervise.rs`).
         crate::supervise::arm_last_resort(
-            console.tty.as_raw_fd(),
-            console.tty0.as_raw_fd(),
-            keyboard_mode,
-            console.previous,
-            number,
+            self.tty.as_raw_fd(),
+            self.tty0.as_raw_fd(),
+            self.keyboard_mode,
+            self.previous,
+            self.number,
         );
+        self.restored = false;
+        let taken = self.take(switch);
+        if taken.is_err() {
+            self.restore();
+        }
+        taken
+    }
 
+    /// The changes of [`Console::hold`].
+    fn take(&self, switch: bool) -> Result<()> {
         let mode = VtMode {
             mode: VT_PROCESS,
             waitv: 0,
@@ -142,23 +169,25 @@ impl Console {
             acqsig: ACQUIRE_SIGNAL as libc::c_short,
             frsig: 0,
         };
-        if unsafe { libc::ioctl(console.tty.as_raw_fd(), VT_SETMODE as _, &mode) } < 0 {
+        if unsafe { libc::ioctl(self.tty.as_raw_fd(), VT_SETMODE as _, &mode) } < 0 {
             return Err(io::Error::last_os_error()).context("switching consoles by signal");
         }
         if switch {
-            console.show(number).context("showing the login console")?;
+            self.show(self.number)
+                .context("showing the login console")?;
         }
-        ioctl_value(&console.tty, KDSETMODE, KD_GRAPHICS).context("console to graphics mode")?;
-        ioctl_value(&console.tty, KDSKBMODE, K_OFF).context("console keyboard off")?;
+        ioctl_value(&self.tty, KDSETMODE, KD_GRAPHICS).context("console to graphics mode")?;
+        ioctl_value(&self.tty, KDSKBMODE, K_OFF).context("console keyboard off")?;
         log(
             "reclogind",
             format_args!(
-                "took console {number} (console {} was shown{})",
-                console.previous,
+                "took console {} (console {} was shown{})",
+                self.number,
+                self.previous,
                 if switch { "" } else { ", and stays shown" }
             ),
         );
-        Ok(console)
+        Ok(())
     }
 
     /// Show console `number` and wait until it is shown.
@@ -194,7 +223,8 @@ impl Console {
     }
 
     /// Text mode, the keyboard as it was, automatic switching, and the
-    /// console we started from shown again. Every step is tried.
+    /// console we started from shown again. Every step is tried. Nothing is
+    /// done when the console is not held.
     pub fn restore(&mut self) {
         if self.restored {
             return;
@@ -304,6 +334,10 @@ impl Daemon {
     /// After the console signals waiting were answered: act on which
     /// console the kernel says is shown, never on the order they came in.
     pub(crate) fn console_changed(&mut self) -> Next {
+        // The console is not held and there is nothing to show on it.
+        if self.waiting.is_some() {
+            return Next::Continue;
+        }
         if !self.console.is_shown() {
             if self.shown {
                 self.release_display();

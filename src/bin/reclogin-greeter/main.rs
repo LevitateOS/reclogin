@@ -36,13 +36,14 @@ use chrono::{Local, Timelike};
 use reclogin::brand::Brand;
 use reclogin::log;
 use reclogin::protocol::{
-    MessageKind, PromptKind, Secret, State, ToDaemon, ToGreeter, Who, GREETER_EXIT_NO_MODE, VERSION,
+    MessageKind, PromptKind, Secret, State, ToDaemon, ToGreeter, Who, GREETER_EXIT_NO_MODE,
+    GREETER_EXIT_NO_SCREEN, VERSION,
 };
 use tiny_skia::Pixmap;
 
 use form::{Action, Focus, Form, Goal, Row};
 use input::{Happening, Input};
-use kms::Screen;
+use kms::{NoScreen, Screen};
 use link::Link;
 use paint::{Area, Look};
 use screens::{login, Clock, Target};
@@ -78,6 +79,10 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             log(WHO, format_args!("{e:#}"));
+            // No screen is not a failure: reclogind waits for one.
+            if e.downcast_ref::<NoScreen>().is_some() {
+                return ExitCode::from(GREETER_EXIT_NO_SCREEN);
+            }
             // reclogind names this one in its log (and counts it).
             if e.downcast_ref::<NoMode>().is_some() {
                 return ExitCode::from(GREETER_EXIT_NO_MODE);
@@ -87,7 +92,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// The display took no mode (or showed no first frame): the exit status
+/// A connected screen took no mode (or showed no first frame): the exit status
 /// says so (`GREETER_EXIT_NO_MODE`).
 #[derive(Debug)]
 struct NoMode;
@@ -153,7 +158,7 @@ fn render_options(args: &[String]) -> Result<Option<sample::Options>> {
 
 /// The first three messages: who we talk to, the display, the state.
 /// Load Brand + Look as soon as Hello arrives so font/PNG decoding overlaps
-/// with reclogind's logind handshake and Console::take().
+/// with reclogind's logind handshake and taking the console.
 fn start(link: &mut Link) -> Result<Option<(Look, OwnedFd, State)>> {
     let brand_dir = match link.next()? {
         (ToGreeter::Hello { version, brand_dir }, _) if version == VERSION => brand_dir,
@@ -236,6 +241,7 @@ fn run(locked: bool) -> Result<()> {
     let Some((mut look, display, state)) = start(&mut link.borrow_mut())? else {
         return Ok(());
     };
+    // `NoScreen` passes through: `main` looks for it first.
     let mut screen = Screen::new(display).map_err(|e| e.context(NoMode))?;
     let (w, h) = screen.size();
     let form = Form::new(&state);
@@ -359,7 +365,7 @@ impl Greeter {
             if let Some(happening) = self.input.repeat_now(Instant::now()) {
                 self.on_happening(happening);
             }
-            self.tick();
+            self.tick()?;
             let minute = Local::now().minute();
             if minute != self.minute {
                 self.minute = minute;

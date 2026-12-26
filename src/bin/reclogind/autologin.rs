@@ -4,7 +4,9 @@
 //! optionally, a session in `autologin_session`. At `reclogind`'s start, and
 //! only then, that session is started without a password and without a
 //! countdown. There is no second chance: if it fails, or when the session
-//! ends, the login screen is what is shown.
+//! ends, the login screen is what is shown. A start with no screen connected
+//! puts it off until one is (`waiting.rs`); waiting does not use up the
+//! once-per-boot mark below.
 //!
 //! How nobody else gets in through this (the whole of the safety argument):
 //!
@@ -121,7 +123,8 @@ fn choose_session(wanted: Option<&str>, user: &str, installed: &[Session]) -> Op
 
 impl Daemon {
     /// At `reclogind`'s start, with the greeter up: start the automatic
-    /// session, or show why not. Called once, from `run`.
+    /// session, or show why not. Called once: from `run`, or when the screen
+    /// it waited for is there (`waiting.rs`).
     pub(crate) fn start_autologin(&mut self, config: &Config, screen_free: bool) {
         let Some(name) = config.autologin.as_deref().map(str::trim) else {
             return;

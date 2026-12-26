@@ -7,7 +7,7 @@
 //! session (`session`). Later stages add, each in its own module: `xserver`
 //! (X sessions), `logind` (who is logged in, power, bringing a session to
 //! the front, through the helper `reclogind --login-service`, `loginhelper`),
-//! `guest`, `autologin`.
+//! `guest`, `autologin`. With no screen connected it waits (`waiting`).
 
 mod autologin;
 mod console;
@@ -29,6 +29,7 @@ mod sessions;
 mod state;
 mod supervise;
 mod users;
+mod waiting;
 mod worker;
 mod xserver;
 
@@ -49,6 +50,10 @@ use greeter::Greeter;
 use inputs::Inputs;
 
 const WHO: &str = "reclogind";
+
+/// Logged when the console in front is a user session's.
+const SESSION_IN_FRONT: &str =
+    "a user session's console is shown; the login screen waits until its console is shown";
 
 struct Options {
     console: u32,
@@ -75,7 +80,8 @@ Runs the login screen on console N (default 7). Must run as root.
                        is still in graphics mode, give it back and show console 1
 
 Exit status: 0 stopped on request, 1 an error, 2 bad arguments, 3 gave up
-after the greeter failed three times within a minute.";
+after the greeter failed three times within a minute. No connected screen is
+not a failure: reclogind waits for one.";
 
 fn options() -> Result<Option<Options>> {
     let own = std::env::current_exe().context("finding reclogind's own path")?;
@@ -211,6 +217,10 @@ struct Daemon {
     login: login::Login,
     /// Who is logged in, power, returning to a session (`logind.rs`).
     logind: logind::Service,
+    /// No screen is connected: when to look again (`waiting.rs`).
+    waiting: Option<Instant>,
+    /// The settings for an automatic login put off until a screen is there.
+    autologin: Option<Config>,
 }
 
 enum Next {
@@ -245,19 +255,25 @@ fn run(options: Options) -> Result<()> {
     let active = console::active_console();
     let take_over = !active.is_some_and(|n| logind.session_on(n));
     // Every early return below drops `console`, which gives it back.
-    let mut console = Console::take(options.console, take_over)?;
-    if take_over {
-        display
-            .take()
-            .with_context(|| format!("becoming the master of {}", display.path))?;
-    } else {
-        // Opening it may have made us its master (a text console in
-        // front): a desktop started from there must be able to have it.
+    let mut console = Console::open(options.console)?;
+    // With no screen connected neither the console nor the display is taken:
+    // the console stays usable while we wait (`waiting.rs`).
+    let no_screen = take_over && !display.has_screen();
+    let shown = take_over && !no_screen;
+    if no_screen {
         display.give_up_quietly();
-        log(
-            WHO,
-            "a user session's console is shown; the login screen waits until its console is shown",
-        );
+    } else {
+        console.hold(take_over)?;
+        if take_over {
+            display
+                .take()
+                .with_context(|| format!("becoming the master of {}", display.path))?;
+        } else {
+            // Opening it may have made us its master (a text console in
+            // front): a desktop started from there must be able to have it.
+            display.give_up_quietly();
+            log(WHO, SESSION_IN_FRONT);
+        }
     }
     log(WHO, format_args!("display {}", display.path));
     greeter::configure(greeter::Settings {
@@ -274,7 +290,7 @@ fn run(options: Options) -> Result<()> {
     let mut inputs = Inputs::default();
     // Started, sent hello, the display and the state; a greeter that cannot
     // be started counts as a failure like one that crashes.
-    let greeter = match supervisor.launch_until_up(&display, take_over) {
+    let greeter = match supervisor.launch_until_up(&display, shown) {
         Ok(greeter) => greeter,
         Err(reason) => supervise::give_up(
             &mut console,
@@ -289,10 +305,12 @@ fn run(options: Options) -> Result<()> {
         display,
         inputs,
         greeter,
-        shown: take_over,
+        shown,
         supervisor,
         login: login::Login::default(),
         logind,
+        waiting: None,
+        autologin: None,
     };
     daemon.login.guest = guest;
     daemon.login.guest_rules_unchecked = !loaded.config.guest_rules_check;
@@ -300,8 +318,13 @@ fn run(options: Options) -> Result<()> {
     // the automatic login (which, for the guest, waits for it).
     daemon.start_guest_cleanup("at start");
     // Automatic login, once, now that the greeter is up to show a failure
-    // (`autologin.rs`).
-    daemon.start_autologin(&loaded.config, take_over);
+    // (`autologin.rs`), or once there is a screen.
+    if no_screen {
+        daemon.start_waiting();
+        daemon.autologin = Some(loaded.config.clone());
+    } else {
+        daemon.start_autologin(&loaded.config, take_over);
+    }
     if !take_over {
         // The session in front: when it ends and nothing else is shown, the
         // login console is (`logind.rs`).
@@ -500,6 +523,9 @@ impl Daemon {
         if let Next::Stop = self.logind_tick() {
             return Next::Stop;
         }
+        if let Next::Stop = self.look_for_screen() {
+            return Next::Stop;
+        }
         let now = Instant::now();
         if !self.login.greeter_away() {
             if let Some(why) = self.greeter.hung(now) {
@@ -523,11 +549,16 @@ impl Daemon {
         // Something timed in the login service's helper (a restart, a return
         // to check) shortens the wait.
         // A running session's desktop is looked at now and then
-        // (`login.rs`).
-        let other = match (self.logind.wait_ms(), self.login.wait_ms()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        // (`login.rs`), and while waiting for a screen so is that
+        // (`waiting.rs`).
+        let other = [
+            self.logind.wait_ms(),
+            self.login.wait_ms(),
+            self.waiting_ms(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         match (self.greeter_timeout(), other) {
             (-1, Some(ms)) => ms,
             (base, Some(ms)) => base.min(ms),
@@ -690,7 +721,12 @@ impl Daemon {
     /// The inputs revoked, the display given up, the console as it was.
     fn give_back(&mut self) {
         self.inputs.revoke_all();
-        self.display.give_up();
+        if self.waiting.is_some() {
+            // Given up already.
+            self.display.give_up_quietly();
+        } else {
+            self.display.give_up();
+        }
         self.console.restore();
     }
 }

@@ -29,9 +29,13 @@ use zeroize::Zeroizing;
 /// The protocol version both sides must agree on. `Hello` carries it.
 pub const VERSION: u32 = 2;
 
-/// The greeter's exit status when it cannot set a mode on the display it
-/// was given; reclogind names it in the log (and counts it like any failure).
+/// The greeter's exit status when a connected screen took no mode; reclogind
+/// names it in the log and counts it like any failure.
 pub const GREETER_EXIT_NO_MODE: u8 = 4;
+
+/// The greeter's exit status when no screen is connected to the card it was
+/// given; never counted: reclogind waits for a screen.
+pub const GREETER_EXIT_NO_SCREEN: u8 = 5;
 
 /// The greeter's end of the socket is this file descriptor in the greeter.
 pub const GREETER_SOCKET_FD: i32 = 3;

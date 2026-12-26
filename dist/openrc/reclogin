@@ -7,7 +7,8 @@
 # a crashed greeter itself, and after three failures within a minute it
 # exits with status 3 and must stay stopped so the machine stays on its text
 # logins. supervise-daemon cannot leave out a respawn for one exit status,
-# so it is not used.
+# so it is not used. No connected screen is not a failure: reclogind stays
+# running and waits for one.
 #
 # OpenRC starts the wrapper reclogind-run, not reclogind itself: OpenRC runs
 # stop_post only on a requested stop, and the wrapper gives console 7 back

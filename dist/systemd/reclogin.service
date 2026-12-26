@@ -3,6 +3,7 @@
 # Text logins stay on consoles 1 to 6. reclogind restarts a crashed greeter
 # itself; after three failures within a minute it exits with status 3, and
 # systemd does not start it again, so the machine stays on its text logins.
+# No connected screen is not a failure: reclogind waits for one.
 # A reclogind that fails in another way is started again at most twice
 # within a minute (StartLimit*), never endlessly.
 

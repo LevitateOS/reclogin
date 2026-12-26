@@ -715,7 +715,8 @@ impl Daemon {
         // ended, and the login console is not shown: if nothing else took
         // its place, the login console is shown. A person on another
         // console (a text login, say) is left where they are.
-        if let Some(shown) = self.logind.foreground {
+        // While waiting for a screen (`waiting.rs`) there is none to show.
+        if let Some(shown) = self.logind.foreground.filter(|_| self.waiting.is_none()) {
             let view = &self.logind.view;
             if view.available && !view.local().any(|s| s.console == shown) {
                 self.logind.foreground = None;
@@ -752,7 +753,11 @@ impl Daemon {
     /// The display taken back and the paused greeter resumed, when the
     /// login console is the one shown (`console.rs`).
     fn retake_display(&mut self) -> Next {
-        if self.shown || !self.console.is_shown() || self.login.greeter_away() {
+        if self.shown
+            || self.waiting.is_some()
+            || !self.console.is_shown()
+            || self.login.greeter_away()
+        {
             return Next::Continue;
         }
         self.show_greeter()
