@@ -37,6 +37,7 @@ storage that is overwritten after use (see "Secrets on the way").
 | `/etc/vconsole.conf` | reclogind | `XKBLAYOUT`, `XKBVARIANT`, `XKBMODEL`, `XKBOPTIONS`, only when `xorg.conf.d` gave no layout (systemd's place, so LevitateOS). `KEYMAP=` (and OpenRC's `/etc/conf.d/loadkeys`) is a console keymap, not an XKB layout, and is not read. |
 | `/var/lib/reclogin/last.json` | reclogind (reads and writes) | The last user and each user's last session. Root's: folder 0700, file 0600, replaced atomically; missing or damaged is the same as empty. |
 | `/etc/locale.conf` | reclogind | `LC_TIME` or `LANG`, for a 12- or 24-hour clock. |
+| `/usr/lib/recab/immutable` | reclogind | recab's marker on an A/B installation; its first word, `A` or `B`, is the booted root, shown after the host name. Absent without A/B. |
 | `/usr/share/reclogin/` | greeter | The brand folder: `brand.json`, the background PNGs it lists (`backgrounds/`), and the fonts in `fonts/` (or `../fonts/`). |
 | `/etc/localtime` | greeter | The time zone of the clock. |
 | `/dev/input/` (listing only), `/sys`, `/run/udev/data` | greeter | libinput's device list and properties. |

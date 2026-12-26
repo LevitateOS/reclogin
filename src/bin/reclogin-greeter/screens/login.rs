@@ -214,7 +214,14 @@ pub(super) fn header(p: &mut Painter, v: &View, _height: f32) {
     );
     p.put(&date, RIGHT - date.width, y);
     y += date.height + 4.0;
-    let host = v.state.hostname.to_uppercase();
+    let mut host = v.state.hostname.to_uppercase();
+    if let Some(root) = &v.state.root {
+        if !host.is_empty() {
+            host.push_str(" · ");
+        }
+        host.push_str("ROOT ");
+        host.push_str(root);
+    }
     let host = p.lay(
         &[(
             &host,

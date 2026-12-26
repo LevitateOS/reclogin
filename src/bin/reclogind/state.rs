@@ -1,11 +1,11 @@
 //! What the login screen shows that comes from the system, put together.
 //!
 //! Users, sessions, layouts, the last user and last sessions (`last.rs`),
-//! hostname and clock style are read from the system each time a greeter
-//! starts or the login service's view changes. Who is logged in and which
-//! power actions the login service allows come from its helper
-//! ([`crate::logind`]): while that is not reporting nobody is marked as
-//! logged in and no power action is offered. The marks and the running
+//! hostname, the booted A/B root and clock style are read from the system
+//! each time a greeter starts or the login service's view changes. Who is
+//! logged in and which power actions the login service allows come from its
+//! helper ([`crate::logind`]): while that is not reporting nobody is marked
+//! as logged in and no power action is offered. The marks and the running
 //! sessions are the local ones (`seat0`, with a console); who is logged in
 //! at all (`others_logged_in`) counts everyone.
 //!
@@ -60,6 +60,7 @@ pub fn read(config: &Config, login: &View) -> State {
     let installed_sessions = sessions.clone();
     let mut state = State {
         hostname: host::hostname(),
+        root: host::booted_root(Path::new(host::SLOT_MARKER)),
         users,
         sessions,
         last_session_for,

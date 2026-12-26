@@ -171,6 +171,10 @@ pub enum MessageKind {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
     pub hostname: String,
+    /// The A/B root the computer is booted into, "A" or "B"; `None` without
+    /// A/B.
+    #[serde(default)]
+    pub root: Option<String>,
     /// The users that may be chosen from the list, in the order shown.
     pub users: Vec<User>,
     /// The desktop sessions installed and valid, in the order shown.

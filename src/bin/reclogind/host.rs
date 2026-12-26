@@ -1,8 +1,10 @@
-//! The machine's name and its language's clock style.
+//! The machine's name, its booted A/B root and its language's clock style.
 
 use std::path::Path;
 
 pub const LOCALE_CONF: &str = "/etc/locale.conf";
+/// recab writes this into each root of an A/B installation.
+pub const SLOT_MARKER: &str = "/usr/lib/recab/immutable";
 
 pub fn hostname() -> String {
     let mut buf = [0u8; 256];
@@ -17,6 +19,14 @@ pub fn hostname() -> String {
     std::fs::read_to_string("/etc/hostname")
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
+}
+
+/// The A/B root the computer is booted into: the first word of recab's
+/// marker, `A` or `B`. `None` without A/B (no file).
+pub fn booted_root(marker: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(marker).ok()?;
+    let slot = text.split_whitespace().next()?;
+    matches!(slot, "A" | "B").then(|| slot.to_string())
 }
 
 /// The system's language for times: `LC_TIME`, else `LANG`, from

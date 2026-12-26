@@ -93,6 +93,7 @@ pub struct Options {
 fn sample_state() -> State {
     State {
         hostname: "workstation".into(),
+        root: Some("A".into()),
         users: vec![
             User {
                 name: "ada".into(),

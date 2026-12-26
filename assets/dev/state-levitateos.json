@@ -1,5 +1,6 @@
 {
   "hostname": "workstation",
+  "root": "A",
   "users": [
     {
       "name": "ada",
