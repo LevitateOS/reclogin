@@ -342,6 +342,17 @@ impl Daemon {
             if self.shown {
                 self.release_display();
             }
+            // A desktop now in front: when it ends and nothing else is
+            // shown, the login console is (`logind.rs`).
+            if let Some(active) = self.console.active() {
+                let desktop =
+                    self.logind.view.local().any(|s| {
+                        s.console == active && matches!(s.kind.as_str(), "wayland" | "x11")
+                    });
+                if desktop {
+                    self.logind.foreground = Some(active);
+                }
+            }
             return Next::Continue;
         }
         // A session is starting or runs (its console comes back), or the

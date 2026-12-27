@@ -2,14 +2,15 @@
 //! (`docs/reclogin-design/AcornShutDown.dc.html`): "Shut down for
 //! everyone?", who is still logged in and what it costs them, "… anyway" and
 //! "Cancel", with the footer action it is about marked. The list shows
-//! everyone, the logged-in ones lit. Positions and sizes are the design's,
-//! in 1920×1080 units.
+//! everyone (as many as fit, from around the first one logged in), the
+//! logged-in ones lit. Positions and sizes are the design's, in 1920×1080
+//! units.
 
 use reclogin::protocol::{MessageKind, PowerAction};
 
 use super::login::{
-    footer, header, header_height, message_look, notice_line, View, FOOTER_H, FORM_W, FORM_X,
-    HEIGHT, LEFT, LIST_W, ROW_H, TOP,
+    footer, header, header_height, message_look, notice_line, rows_that_fit, window, View,
+    FOOTER_H, FORM_W, FORM_X, HEIGHT, LEFT, LIST_W, ROW_H, TOP,
 };
 use super::Target;
 use crate::form::Focus;
@@ -29,7 +30,10 @@ pub fn draw(p: &mut Painter, v: &View, action: PowerAction) {
     let header_h = header_height(p);
     let caps_label = sans(11.0, pal.text_muted).tracking(0.14);
     let label_h = p.line_height(&caps_label);
-    let list_h = label_h + 18.0 + 1.0 + v.state.users.len() as f32 * ROW_H;
+    let users = v.state.users.len();
+    let first = v.state.users.iter().position(|u| u.logged_in).unwrap_or(0);
+    let shown = window(users, rows_that_fit(p), first);
+    let list_h = label_h + 18.0 + 1.0 + shown.len() as f32 * ROW_H;
 
     let headline_style = Style::new(Face::SerifDisplay, 84.0, pal.text)
         .tracking(-0.035)
@@ -91,6 +95,9 @@ pub fn draw(p: &mut Painter, v: &View, action: PowerAction) {
     p.rule_h(LEFT, list_top, LIST_W, 1.0, pal.rule);
     let mut row_top = list_top + 1.0;
     for (i, user) in v.state.users.iter().enumerate() {
+        if !shown.contains(&i) {
+            continue;
+        }
         row(p, row_top, i, &user.real_name, user.logged_in);
         row_top += ROW_H;
     }

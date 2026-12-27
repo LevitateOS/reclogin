@@ -8,9 +8,8 @@
 //!
 //! `close_device` revokes the device before reclogind lets its handle go:
 //! a greeter that keeps its own copy after closing cannot go on reading.
-//! A device is open at most once at a time, and one greeter may open at
-//! most [`OPENS_MAX`] devices in its life (closing and opening again counts),
-//! so that open-close loops cannot get round [`OPEN_MAX`].
+//! A device is open at most once at a time, and at most [`OPEN_MAX`] are
+//! open at once.
 
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -26,8 +25,6 @@ const EVIOCREVOKE: libc::c_ulong = 0x4004_4591;
 /// The most input devices open for the greeter at once (request ids are
 /// the greeter's; each one holds a descriptor here).
 const OPEN_MAX: usize = 64;
-/// The most devices one greeter may open in its life.
-const OPENS_MAX: usize = 1024;
 /// The character-device major number of the input subsystem.
 const INPUT_MAJOR: u32 = 13;
 
@@ -35,10 +32,8 @@ const INPUT_MAJOR: u32 = 13;
 pub struct Inputs {
     /// Request id to reclogind's handle and the device number it is.
     open: HashMap<u64, (OwnedFd, libc::dev_t)>,
-    /// The greeter (`Supervisor::generation`) `opened` counts for.
+    /// The greeter (`Supervisor::generation`) the open devices are for.
     generation: u64,
-    /// Devices that greeter opened so far.
-    opened: usize,
 }
 
 impl Inputs {
@@ -49,7 +44,6 @@ impl Inputs {
             // A new greeter: the old one's devices were revoked when it went.
             self.revoke_all();
             self.generation = generation;
-            self.opened = 0;
         }
         let name = path.as_os_str().as_bytes();
         let number = name
@@ -63,11 +57,6 @@ impl Inputs {
         }
         if self.open.len() >= OPEN_MAX {
             return Err(format!("{OPEN_MAX} devices are open already"));
-        }
-        if self.opened >= OPENS_MAX {
-            return Err(format!(
-                "this greeter has opened {OPENS_MAX} devices already"
-            ));
         }
         let c_path = CString::new(name).map_err(|_| "bad path")?;
         let fd = unsafe {
@@ -94,7 +83,6 @@ impl Inputs {
         if self.open.values().any(|(_, rdev)| *rdev == st.st_rdev) {
             return Err("that device is open already".into());
         }
-        self.opened += 1;
         let copy = fd.try_clone().map_err(|e| e.to_string())?;
         self.open.insert(id, (fd, st.st_rdev));
         Ok(copy)

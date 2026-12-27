@@ -13,9 +13,11 @@ use std::path::Path;
 use reclogin::protocol::User;
 
 pub fn listable(passwd: &Path, shells: &Path) -> Vec<User> {
-    let Ok(text) = std::fs::read_to_string(passwd) else {
+    let Ok(bytes) = std::fs::read(passwd) else {
         return Vec::new();
     };
+    // A full name in an old character set must not lose the whole list.
+    let text = String::from_utf8_lossy(&bytes);
     let shells: Option<HashSet<String>> = std::fs::read_to_string(shells).ok().map(|text| {
         text.lines()
             .map(str::trim)

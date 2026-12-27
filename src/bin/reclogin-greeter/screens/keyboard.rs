@@ -62,8 +62,10 @@ pub fn draw(p: &mut Painter, v: &View) {
             .unwrap_or(&u.name)
             .to_string()
     });
-    let (head, tail): (String, String) = if talking {
+    let (head, tail): (String, String) = if v.form.talk.changing {
         ("Choose a ".into(), "new password.".into())
+    } else if talking {
+        ("One more ".into(), "question.".into())
     } else {
         match (screen, &first_name) {
             (Screen::NoUsers, _) => ("Log in with ".into(), "a user name.".into()),
@@ -264,7 +266,7 @@ fn other_row(p: &mut Painter, top: f32) {
 /// "Log in" (or "Change and log in") beside the password field, 60 high.
 fn log_in_button(p: &mut Painter, v: &View, x: f32, top: f32) {
     let pal = p.palette();
-    let text = if v.form.talking() {
+    let text = if v.form.talk.changing {
         "CHANGE AND LOG IN"
     } else {
         "LOG IN"

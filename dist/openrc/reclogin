@@ -10,7 +10,7 @@
 # the wrapper has ended by itself. The wrapper gives console 7 back however
 # reclogind ended (OpenRC runs stop_post only on a requested stop), passes
 # SIGTERM, SIGINT and SIGHUP on, and starts a crashed reclogind again, at
-# most three starts within a minute, as reclogin.service does. Not after
+# most three starts within two minutes, as reclogin.service does. Not after
 # status 3: reclogind restarts a crashed greeter itself, and after three
 # failures within three minutes it exits with that status and must stay
 # stopped so the machine stays on its text logins. supervise-daemon cannot
@@ -24,7 +24,7 @@ pidfile="/run/${RC_SVCNAME}.pid"
 # reclogind writes to standard error; the give-up reason also goes to
 # syslog directly.
 output_logger="logger -t reclogind -p daemon.info"
-error_logger="logger -t reclogind -p daemon.err"
+error_logger="logger -t reclogind -p daemon.info"
 # SIGTERM (passed on by the wrapper): reclogind tells the greeter to quit,
 # waits up to 15 seconds for a login being set up to close, and gives the
 # console back. A running desktop is not ended: its session worker outlives

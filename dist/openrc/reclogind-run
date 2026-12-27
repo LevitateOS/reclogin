@@ -11,7 +11,7 @@
 # (`reclogind --reset-console 7` does nothing when reclogind already did).
 #
 # Then it does what reclogin.service has systemd do: a reclogind that failed
-# is started again after a second, with at most three starts within a minute.
+# is started again after a second, with at most three starts within two minutes.
 # Not after status 0 (stopped), 2 (bad arguments) or 3 (gave up after three
 # greeter failures), and not once one of those signals has come. Otherwise it
 # exits with reclogind's status, so that status 3 still shows.
@@ -20,7 +20,7 @@ RECLOGIND=/usr/bin/reclogind
 PIDFILE=/run/reclogin/reclogind.pid
 # StartLimitBurst and StartLimitIntervalSec of reclogin.service.
 START_LIMIT=3
-START_INTERVAL=60
+START_INTERVAL=120
 
 # The traps first. A signal is remembered (nothing is started again after
 # one) and passed on to what runs now, reclogind or the pause's sleep; one

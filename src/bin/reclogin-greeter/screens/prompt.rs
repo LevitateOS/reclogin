@@ -16,7 +16,7 @@ use super::{Screen, Target};
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use reclogin::protocol::RunningSession;
 
-use crate::form::guest_running;
+use crate::form::{guest_running, Focus};
 use crate::paint::text::{Face, Style};
 use crate::paint::Painter;
 
@@ -193,6 +193,16 @@ pub fn draw(p: &mut Painter, v: &View) {
         let top = y + 30.0 + 52.0 + 24.0;
         p.put(label, FORM_X, top);
         p.rule_h(FORM_X, top + label.height + 2.0, label.width, 1.0, pal.rule);
+        if v.form.focus == Focus::EndGuest {
+            p.border(
+                FORM_X - 8.0,
+                top - 8.0,
+                label.width + 16.0,
+                label.height + 16.0,
+                1.0,
+                pal.accent,
+            );
+        }
         p.hit(
             FORM_X,
             top - 8.0,

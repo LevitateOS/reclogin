@@ -302,7 +302,8 @@ fn serve(channel: &Channel) -> io::Result<()> {
             }
         } else if wanted {
             // Due, but too soon: read as soon as allowed.
-            settle = Some(not_before);
+            next_read = not_before;
+            settle = None;
         }
 
         // Wait for a request, a signal, or the next due time.

@@ -27,9 +27,10 @@
 //!    (`pam_permit` for auth), so it must only ever be reached through the
 //!    worker's [`worker_login`], which has no conversation: a question from
 //!    any module is refused. Its account and session lines are those of
-//!    `reclogin`: a locked or expired account, or one outside its allowed
-//!    time, is refused there as in a normal login. An account whose password
-//!    has expired is refused too (changing it needs the login screen).
+//!    `reclogin`: an expired account, or one outside its allowed time, is
+//!    refused there as in a normal login. An account whose password has
+//!    expired is refused too (changing it needs the login screen). A locked
+//!    password (`passwd -l`) does not stop it: no password is asked for.
 //!
 //! The sentence the screen shows on a failure is `Entry::line`: "Automatic
 //! login did not work." and the reason.

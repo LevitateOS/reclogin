@@ -474,7 +474,10 @@ impl Greeter {
                     _ => self.form.ask(id, kind, text),
                 }
             }
-            ToGreeter::Message { kind, text } => self.form.talk.messages.push((kind, text)),
+            ToGreeter::Message { kind, text } => {
+                self.form.talk.changing |= kind == MessageKind::Success;
+                self.form.talk.messages.push((kind, text));
+            }
             // A power action was refused or failed: the service's reason,
             // as the error line (the question, if open, stays).
             ToGreeter::PowerRefused { text } => {
@@ -663,7 +666,10 @@ impl Greeter {
                     self.act(action);
                 }
             }
-            Target::EndGuest => self.end_guest(),
+            Target::EndGuest => {
+                self.form.focus = Focus::EndGuest;
+                self.end_guest();
+            }
             Target::SessionOption(_) | Target::Menu | Target::Confirm => {}
             Target::OnScreenKeyboard => osk::open(&mut self.form, &self.state),
             Target::Key(id) => self.press_key(id),
@@ -739,6 +745,7 @@ impl Greeter {
             Action::SwitchConsole(number) => self.send(&ToDaemon::SwitchConsole { number }),
             Action::ChooseSession(id) => self.send(&ToDaemon::ChooseSession { id }),
             Action::NextLayout => self.next_layout(),
+            Action::EndGuest => self.end_guest(),
             Action::Power { action, confirmed } => {
                 self.form.question = None;
                 self.form.focus = Focus::Power(action);

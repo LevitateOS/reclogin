@@ -449,9 +449,10 @@ impl Daemon {
     /// only end the greeter's own login attempt, and a cancel that crossed
     /// the pause must not leave that attempt running). `answer` is let
     /// through renamed to a question that does not exist, so that its raw
-    /// secret packet is read and dropped. Everything else is refused, logged
-    /// once per kind until the console is shown again, and answered where
-    /// the greeter waits for an answer.
+    /// secret packet is read and dropped; the login that asked ends then, as
+    /// after `cancel`, so that the greeter's form is free again. Everything
+    /// else is refused, logged once per kind until the console is shown
+    /// again, and answered where the greeter waits for an answer.
     pub(crate) fn refuse_while_paused(&mut self, message: ToDaemon) -> Result<ToDaemon, Next> {
         let kind = message.kind();
         let refuse_log = |this: &mut Daemon| {
@@ -469,6 +470,9 @@ impl Daemon {
             | ToDaemon::Cancel => Ok(message),
             ToDaemon::Answer { .. } => {
                 refuse_log(self);
+                if let Next::Stop = self.on_login_message(ToDaemon::Cancel) {
+                    return Err(Next::Stop);
+                }
                 Ok(ToDaemon::Answer {
                     prompt_id: u64::MAX,
                 })

@@ -2,10 +2,11 @@
 //! (`docs/reclogin-design/AcornExpiredPassword.dc.html`): an expired
 //! password being changed, or anything else an administrator set up. The
 //! user list shrinks to the person logging in and "Someone else" (which
-//! cancels); the headline is "Choose a new password."; PAM's messages are
+//! cancels); the headline is "Choose a new password." when the password is
+//! being changed, else "One more question."; PAM's messages are
 //! listed word for word above the fields; each question is a field with
 //! PAM's own prompt as its label, the last one being typed; "Change and log
-//! in" answers, "Cancel" abandons the attempt. Positions and sizes are the
+//! in" (or "Log in") answers, "Cancel" abandons the attempt. Positions and sizes are the
 //! design's, in 1920×1080 units.
 
 use super::login::{
@@ -34,13 +35,15 @@ pub fn draw(p: &mut Painter, v: &View) {
     let headline_style = Style::new(Face::SerifDisplay, 76.0, pal.text)
         .tracking(-0.035)
         .line_height(0.98);
+    let (head, tail) = if v.form.talk.changing {
+        ("Choose a ", "new password.")
+    } else {
+        ("One more ", "question.")
+    };
     let headline = p.lay(
         &[
-            ("Choose a ", headline_style),
-            (
-                "new password.",
-                headline_style.italic().with_color(pal.accent),
-            ),
+            (head, headline_style),
+            (tail, headline_style.italic().with_color(pal.accent)),
         ],
         Some(FORM_W),
         false,
@@ -174,7 +177,11 @@ pub fn draw(p: &mut Painter, v: &View) {
     let buttons_top = y + 28.0;
     let label = p.lay(
         &[(
-            "CHANGE AND LOG IN",
+            if v.form.talk.changing {
+                "CHANGE AND LOG IN"
+            } else {
+                "LOG IN"
+            },
             sans(13.0, pal.on_action).weight(600).tracking(0.1),
         )],
         None,

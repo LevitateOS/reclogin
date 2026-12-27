@@ -225,21 +225,21 @@ impl Tty {
     }
 }
 
-/// A console device as nobody's: whatever still has it open is cut off
-/// (hang-up), and it is root's, group `tty` (root's group when there is
-/// none), mode 0620. Never a remembered owner: that could be a user whose
+/// A console device as nobody's: it is root's, group `tty` (root's group when
+/// there is none), mode 0620, and whatever still has it open is then cut off
+/// (hang-up). Never a remembered owner: that could be a user whose
 /// session was not closed. Used by the worker at the end of a session and by
 /// `reclogind` after a worker that did not close its session.
 pub fn give_console_back(fd: RawFd) {
     let group = group_id("tty").unwrap_or(0);
     unsafe {
-        libc::ioctl(fd, TIOCVHANGUP as _, 0 as libc::c_long);
         if libc::fchown(fd, 0, group) != 0 || libc::fchmod(fd, 0o620) != 0 {
             log(
                 WHO,
                 format_args!("giving the console back: {}", io::Error::last_os_error()),
             );
         }
+        libc::ioctl(fd, TIOCVHANGUP as _, 0 as libc::c_long);
     }
 }
 

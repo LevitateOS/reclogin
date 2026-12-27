@@ -61,6 +61,18 @@ fn has_graphics_card() -> bool {
     })
 }
 
+/// Whether a signal that asks `reclogind` to stop waits to be read (they are
+/// blocked while it runs).
+fn stop_pending() -> bool {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigpending(&mut set) == 0
+            && [libc::SIGTERM, libc::SIGINT, libc::SIGHUP]
+                .iter()
+                .any(|&signal| libc::sigismember(&set, signal) == 1)
+    }
+}
+
 /// Why no display could be opened.
 enum Missing {
     /// No `/dev/dri/card*` at all (yet).
@@ -108,6 +120,9 @@ impl Display {
                         );
                     }
                     return Ok(display);
+                }
+                Err(Missing::NoDevice) if stop_pending() => {
+                    bail!("asked to stop before a display device appeared")
                 }
                 Err(Missing::NoDevice) if std::time::Instant::now() < deadline => {
                     if !warned {

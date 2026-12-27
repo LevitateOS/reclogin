@@ -9,11 +9,12 @@
 #
 # Installed as /etc/pam.d/reclogin-autologin on AcornOS. The account and
 # session lines are those of /etc/pam.d/reclogin (dist/pam/reclogin.acornos),
-# so a locked account, an expired one or one outside its allowed times is
-# refused as in a normal login; only the auth line differs.
+# so an expired account or one outside its allowed times is refused as in a
+# normal login (a locked password is not looked at); only the auth line differs.
 auth      required   pam_permit.so
 account   include    base-account
 password  required   pam_deny.so
 session   optional   pam_loginuid.so
+-session  optional   pam_keyinit.so force revoke
 session   include    base-session
 -session  optional   pam_elogind.so

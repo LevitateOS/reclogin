@@ -1141,9 +1141,7 @@ impl Daemon {
             .is_some_and(|t| Instant::now() >= t)
         {
             self.login.cleaner.retry_at = None;
-            if cleanup_failed() || !setid_checked() {
-                self.start_guest_cleanup("after a pause");
-            }
+            self.start_guest_cleanup("after a pause");
         }
         Next::Continue
     }

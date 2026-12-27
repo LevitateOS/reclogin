@@ -228,7 +228,12 @@ impl Greeter {
     }
 
     fn typed_something(&self) -> bool {
-        !self.form.password.is_empty() || !self.form.user_name.is_empty()
+        !self.form.password.is_empty() || self.typed_name()
+    }
+
+    /// The typed name, while no login runs for it.
+    fn typed_name(&self) -> bool {
+        !self.form.user_name.is_empty() && !self.form.busy && !self.form.talking()
     }
 
     /// Idle: switch the screens off after `idle_seconds`, clear what was
@@ -249,10 +254,13 @@ impl Greeter {
             }
         }
         if idle >= CLEAR_AFTER && self.typed_something() {
-            let both = !self.form.password.is_empty() && !self.form.user_name.is_empty();
+            let name = self.typed_name();
+            let both = !self.form.password.is_empty() && name;
             let name_only = self.form.password.is_empty();
             self.form.clear_password();
-            self.form.user_name.clear();
+            if name {
+                self.form.user_name.clear();
+            }
             let what = if both {
                 "The user name and password were"
             } else if name_only {

@@ -270,6 +270,10 @@ pub fn render(options: &Options) -> Result<()> {
         }
         form.notice = sample.notice;
         form.caps_lock = sample.caps_lock;
+        form.talk.changing = sample
+            .messages
+            .iter()
+            .any(|(kind, _)| *kind == MessageKind::Success);
         form.talk.messages = sample.messages;
         for (i, field) in sample.fields.into_iter().enumerate() {
             if field.answered.is_none() {

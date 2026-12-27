@@ -40,6 +40,8 @@ pub enum Focus {
     Session,
     Layout,
     LogIn,
+    /// "End the guest session", under "Return to the guest session".
+    EndGuest,
     /// "Cancel" while PAM asks further questions, and on the power question.
     Cancel,
     /// A power action of the footer (Tab reaches them after "Log in").
@@ -70,6 +72,8 @@ pub enum Action {
     /// the typed password, start the guest, return to a running session, or
     /// answer PAM's question with what is typed.
     Submit,
+    /// End the running guest session.
+    EndGuest,
     /// Abandon the login attempt (its further questions).
     Cancel,
     SwitchConsole(u32),
@@ -140,6 +144,11 @@ pub struct Talk {
     /// Whether PAM asked anything yet. Only its first question, when it is a
     /// secret one, takes the password typed on the login screen.
     pub asked: bool,
+    /// How many of `messages` there were at the last answer.
+    pub answered_at: usize,
+    /// reclogind said the current password was accepted (`Success`): the
+    /// questions after it change the password.
+    pub changing: bool,
 }
 
 pub struct Field {
@@ -261,6 +270,9 @@ impl Form {
                 self.focus = self.entry_focus(state);
             }
         }
+        if self.focus == Focus::EndGuest && !guest_running(state) {
+            self.focus = self.entry_focus(state);
+        }
         // The chosen person got a session (or lost it) while the screen was
         // shown: the screen changes (password field, or the return button),
         // and focus must not stay on a field that is gone.
@@ -342,8 +354,16 @@ impl Form {
         !self.talk.fields.is_empty()
     }
 
-    /// PAM asks a question the person must answer.
+    /// PAM asks a question the person must answer. One asked before is a new
+    /// try: that field, those after it and the messages from before the last
+    /// answer go (the ones since say why it is asked again).
     pub fn ask(&mut self, id: u64, kind: PromptKind, label: String) {
+        if let Some(at) = self.talk.fields.iter().position(|f| f.label == label) {
+            self.talk.fields.truncate(at);
+            let old = self.talk.answered_at.min(self.talk.messages.len());
+            self.talk.messages.drain(..old);
+            self.talk.answered_at = 0;
+        }
         self.talk.fields.push(Field {
             label,
             answer: None,
@@ -361,6 +381,7 @@ impl Form {
     /// then clear the field.
     pub fn answered(&mut self) {
         let kind = self.talk.asking.take().map(|(_, kind)| kind);
+        self.talk.answered_at = self.talk.messages.len();
         if let Some(field) = self
             .talk
             .fields
@@ -389,6 +410,7 @@ impl Form {
         self.talk.fields.clear();
         self.talk.asking = None;
         self.talk.asked = false;
+        self.talk.changing = false;
         self.clear_password();
         self.show_password = false;
         if !ok {
@@ -480,6 +502,9 @@ impl Form {
             order.push(Focus::Layout);
         }
         order.push(Focus::LogIn);
+        if screen == Screen::Guest && guest_running(state) {
+            order.push(Focus::EndGuest);
+        }
         order.extend(power_focuses(state));
         order
     }
@@ -651,6 +676,7 @@ impl Form {
                 Focus::Users => self.entered(state),
                 Focus::UserName => self.focus = Focus::Password,
                 Focus::Password | Focus::LogIn => return self.submit(state),
+                Focus::EndGuest => return Some(Action::EndGuest),
                 Focus::Cancel => return Some(Action::Cancel),
                 Focus::Session => self.open_menu(state),
                 Focus::Layout => return (state.layouts.len() > 1).then_some(Action::NextLayout),
@@ -660,7 +686,12 @@ impl Form {
             Key::Char(' ')
                 if matches!(
                     self.focus,
-                    Focus::Session | Focus::LogIn | Focus::Cancel | Focus::Layout | Focus::Power(_)
+                    Focus::Session
+                        | Focus::LogIn
+                        | Focus::EndGuest
+                        | Focus::Cancel
+                        | Focus::Layout
+                        | Focus::Power(_)
                 ) =>
             {
                 match self.focus {
@@ -669,6 +700,7 @@ impl Form {
                     Focus::Layout => {
                         return (state.layouts.len() > 1).then_some(Action::NextLayout)
                     }
+                    Focus::EndGuest => return Some(Action::EndGuest),
                     Focus::Cancel => return Some(Action::Cancel),
                     _ => return self.submit(state),
                 }

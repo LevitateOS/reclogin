@@ -130,7 +130,9 @@ on AcornOS linux-pam's own `login` (the `base-*` files, whose `base-session`
 is expected to carry `pam_elogind`), plus an explicit
 `-session optional pam_elogind.so` after it, which does nothing when
 `base-session` already registered the session, and `pam_loginuid` before it
-(Alpine's files have none), so that audit records name the person. The libpam functions are declared by hand
+(Alpine's files have none), so that audit records name the person, and
+`pam_keyinit` (`force revoke`), so that the session has a key store of its own,
+revoked at logout. The libpam functions are declared by hand
 (`src/bin/reclogind/pam.rs`) so the crate compiles without libpam's
 development files.
 
@@ -161,7 +163,9 @@ development files.
 4. `pam_acct_mgmt`. On `PAM_NEW_AUTHTOK_REQD` the worker says "Current
    password accepted." (its own line, `MessageKind::Success`), passes on
    what PAM said meanwhile, and runs `pam_chauthtok(PAM_CHANGE_EXPIRED_AUTHTOK)`
-   with its questions on the same screen ("Choose a new password.").
+   with its questions on the same screen ("Choose a new password."; questions
+   without that line are headed "One more question.").
+   A question asked again replaces the earlier try's fields and messages.
 5. The worker says `accepted`. The console is handed to the user only now,
    after the account check.
 6. The worker hands that console's device to the user (owner the user,
@@ -205,11 +209,14 @@ development files.
    console back to root (group `tty`, mode 0620; never a remembered owner),
    `pam_end`, says `ended` and exits.
 10. When the worker has exited, reclogind starts a fresh greeter through
-    the supervisor and shows console 7. The last user and their session
+    the supervisor and shows console 7. A desktop that never ran, or whose
+    process ended with status 126 or 127, gets "The session could not be
+    started." on that screen. The last user and their session
     (`last.rs`) were written at `started`.
 
-`cancel` from the greeter, and a greeter replaced in the middle of a
-conversation, ask the worker to end: it refuses PAM's conversation, closes
+`cancel` from the greeter, a greeter replaced in the middle of a
+conversation, and an `answer` sent while console 7 is not shown (it is
+dropped) ask the worker to end: it refuses PAM's conversation, closes
 what it opened (PAM session, credentials, console) and exits by itself.
 The worker is never killed to make room for a new login: reclogind waits
 for it with its main loop running, and only after it is gone (and one
@@ -360,7 +367,7 @@ is chosen, typed and focused, the screens (`screens/`) only draw it.
 | Screen | Shown when | Sample state |
 |---|---|---|
 | Login (`login.rs`) | a user who is not logged in is chosen | `state-levitateos.json`, `state-acornos.json`, `state-*-wrong-password.json` |
-| Choose a new password (`conversation.rs`) | PAM asks further questions | `state-acornos-expired-password.json` |
+| Choose a new password, or One more question (`conversation.rs`) | PAM asks further questions | `state-acornos-expired-password.json` |
 | Other user (`other.rs`) | the "Other user…" row is chosen: user name and password; the user name is cut to what a login name can be (no control characters, white space, `/` or `:`, no leading `-`, 128 characters) before `begin {typed_user}` | `state-acornos-other-user.json` (session menu open, two layouts) |
 | No accounts (`other.rs`) | `State::users` is empty: a note in place of the list, the same form | `state-levitateos-no-users.json` |
 | Guest (`prompt.rs`) | the Guest row is chosen: the text and "Start guest session"; the button sends `begin {guest}` | `state-acornos-guest.json` |
@@ -382,6 +389,9 @@ For the guest's `begin` see "The guest".
   session `login.rs` chose for it (the chosen one, else the first). A wrong
   password or a session that did not start changes nothing. `last_user` is
   preselected; with none the first user is.
+- **A long list.** When the users and the guest do not all fit between the
+  header and the footer, those around the chosen row are drawn (they move as
+  another is chosen) and "Other user…" stays last.
 - **Layouts.** With one layout the footer shows a plain label; with several
   all are shown, the one in use underlined. Click, or Enter or Space on it
   when focused, switches to the next: the greeter compiles that keymap, the
@@ -390,11 +400,13 @@ For the guest's `begin` see "The guest".
   configured. reclogind keeps nothing: after a greeter restart the first
   layout is in use. A layout that does not exist is written to the log: the
   switcher passes over it, and when it is the first one the keys are `us`.
+  Caps Lock stays as it was across a switch.
 - **Two-press characters.** A dead key or the compose key, then a letter or
   space, gives the character, by the compose table of the system's language
   (`en_US.UTF-8` when that is not a UTF-8 one).
 - **Focus order**: the list, the user name (Other user), the password, the
-  session, the layout (several only), Log in; Tab and Shift+Tab, no trap.
+  session, the layout (several only), Log in, End the guest session (with
+  the guest chosen, while a guest session runs); Tab and Shift+Tab, no trap.
   Choosing a user moves focus to the password, the guest or a logged-in user
   to the button, "Other user…" to the user name; Enter in the user name moves
   to the password. A wrong password keeps the user (or typed name) and the
@@ -500,7 +512,8 @@ starts the greeter paused, as after a session start: the display and state
 go to it when console 7 is shown (someone switches to it), and when that
 session ends while its console is still the one shown and nothing else is,
 `reclogind` shows console 7 (`Service::foreground`). The same rule serves a
-session returned to. A person on another console is left there. When
+session returned to, and a desktop switched to from console 7. A person on
+another console is left there. When
 `reclogind` stops, its restore (and the last-resort restore) shows the
 console it started from only if console 7 is the one shown; otherwise the
 display is not switched away from whatever is shown.
@@ -746,7 +759,8 @@ ends the login screen appears, as after any logout.
    first installed. None installed: refused.
 5. `Daemon::start_login` (`login.rs`), the code `begin` ends with (console,
    worker), with the entry marked `Entry::Automatic`: the worker is sent
-   `start_auto` instead of `start`.
+   `start_auto` instead of `start`. A greeter replaced meanwhile does not end
+   this login (it asks nothing), unless none is shown for want of a screen.
 6. The worker (`autologin::worker_login`) checks the account again itself
    (on the list, not root, not uid 60600, the name is what it was given),
    reads the session, and runs PAM's `reclogin-autologin` with no
@@ -771,9 +785,11 @@ worker's socket is private), only once per boot (the mark file, made before
 anything is tried), only for the account in the root-owned
 `/etc/reclogin.conf`, which the worker rechecks against the user list and
 root. Anyone who can write `/etc/reclogin.conf` or `/etc/pam.d` is root
-already. The account and session lines are those of `reclogin`, so locked or
-expired accounts and `pam_nologin` still refuse. The comment in the PAM files
-says nothing else may name the service.
+already. The account and session lines are those of `reclogin`, so expired
+accounts and `pam_nologin` still refuse. Locking a password (`passwd -l`,
+`usermod -L`) does not stop automatic login, which uses none: remove the
+`autologin` line or give the account an expiry date. The comment in the PAM
+files says nothing else may name the service.
 
 ### The PAM service and the installer
 
@@ -904,9 +920,10 @@ well). A connector without a `DPMS` property has its pipeline disabled
 (`set_crtc` with no buffer) instead, and the mode is set again by the next
 frame. A screen that is brought up meanwhile wakes them too (see "Several
 monitors"). After 60 seconds without input a typed password (also a PAM answer
-being typed) and a typed user name are cleared, with the line "The password
-was cleared after a minute without input." (and its user-name variants). A
-console switch away and back counts as a fresh idle period.
+being typed) and, while no login is under way, a typed user name are cleared,
+with the line "The password was cleared after a minute without input." (and
+its user-name variants). A console switch away and back counts as a fresh idle
+period.
 
 `reclogin-greeter --render-png out.png --brand-dir assets/levitateos --state
 assets/dev/state-levitateos-keyboard.json --at '2026-11-15 21:42'` draws the
@@ -1024,9 +1041,9 @@ unconfined and cannot skip it. `--no-sandbox` turns off the items marked *.
 
 | File | For |
 |---|---|
-| `dist/systemd/reclogin.service` | LevitateOS. After `systemd-logind`, `dbus`, `systemd-user-sessions`; conflicts with `getty@tty7`; `Alias=display-manager.service`. `Restart=on-failure` but not after status 2 or 3, at most three starts a minute; `KillMode=mixed` so only reclogind gets SIGTERM; `TimeoutStopSec=30` (the stop takes up to fifteen seconds plus the greeter's two); output and errors to the journal; `ExecStopPost` runs `reclogind --reset-console 7`. |
+| `dist/systemd/reclogin.service` | LevitateOS. After `systemd-logind`, `dbus`, `systemd-user-sessions`; conflicts with `getty@tty7`; `Alias=display-manager.service`. `Restart=on-failure` but not after status 2 or 3, at most three starts in two minutes; `KillMode=mixed` so only reclogind gets SIGTERM; `TimeoutStopSec=30` (the stop takes up to fifteen seconds plus the greeter's two); output and errors to the journal; `ExecStopPost` runs `reclogind --reset-console 7`. |
 | `dist/openrc/reclogin` | AcornOS. Needs `elogind` and `dbus`, provides `display-manager`. Starts the wrapper `/usr/libexec/reclogin/reclogind-run` in the foreground, backgrounded and tracked by OpenRC (pid file). The wrapper restarts a crashed reclogind, not supervise-daemon, which cannot leave out a respawn for one exit status. Output to syslog through `logger`. `retry="TERM/30/KILL/5"`. `stop_post` kills a reclogind left behind by a killed wrapper (by the pid the wrapper wrote, never by name) and runs `reclogind --reset-console 7`. |
-| `dist/openrc/reclogind-run` | AcornOS, installed as `/usr/libexec/reclogin/reclogind-run` (mode 0755). OpenRC runs `stop_post` only on a requested stop; the wrapper runs reclogind, passes SIGTERM, SIGINT and SIGHUP on, and after reclogind ended for whatever reason runs `reclogind --reset-console 7`. It then starts a failed reclogind again after a second, as the systemd unit does: not after status 0, 2 or 3 or once one of those signals has come, and at most three starts a minute. Otherwise it exits with reclogind's status. Writes reclogind's pid and start time to `/run/reclogin/reclogind.pid`. |
+| `dist/openrc/reclogind-run` | AcornOS, installed as `/usr/libexec/reclogin/reclogind-run` (mode 0755). OpenRC runs `stop_post` only on a requested stop; the wrapper runs reclogind, passes SIGTERM, SIGINT and SIGHUP on, and after reclogind ended for whatever reason runs `reclogind --reset-console 7`. It then starts a failed reclogind again after a second, as the systemd unit does: not after status 0, 2 or 3 or once one of those signals has come, and at most three starts in two minutes. Otherwise it exits with reclogind's status. Writes reclogind's pid and start time to `/run/reclogin/reclogind.pid`. |
 | `dist/sysusers/reclogin.conf` | The account `reclogin`: a system account, no shell, home `/`, no extra groups. The guest account and group (see "The guest"). |
 | `dist/guest/` | The guest's other installed files (see "The guest"). |
 | `dist/reclogin.conf` | The default `/etc/reclogin.conf`: every key, commented out. |
@@ -1057,8 +1074,6 @@ in".
   footer and the session picker while open, its Delete key does not repeat,
   and a key types when the finger goes down (no sliding between keys).
 - Touch is mapped onto the primary screen only.
-- "End the guest session" is reached with a pointer or touch, not with the
-  keyboard.
 - There is no countdown or way to cancel an automatic login, and the login
   screen can show for a moment before the desktop starts. A home folder that
   is encrypted or mounted by the user's password does not work with it.

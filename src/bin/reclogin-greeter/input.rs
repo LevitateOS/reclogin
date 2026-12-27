@@ -156,11 +156,15 @@ impl Keyboard {
     }
 
     /// False, and the old layout stays, when this one cannot be loaded.
+    /// Caps Lock stays as it was.
     fn set_layout(&mut self, layout: &Layout) -> bool {
         match Keyboard::keymap(&self.context, Some(layout)) {
             Ok(keymap) => {
                 self.state = xkb::State::new(&keymap);
-                self.caps = false;
+                if self.caps {
+                    let lock = 1 << keymap.mod_get_index(xkb::MOD_NAME_CAPS);
+                    self.state.update_mask(0, 0, lock, 0, 0, 0);
+                }
                 self.reset_compose();
                 true
             }

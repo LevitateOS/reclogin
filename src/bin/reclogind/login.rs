@@ -65,6 +65,7 @@ const NO_CONSOLE: &str = "There is no free console for the session.";
 const BROKEN: &str = "The login could not be completed.";
 const TRY_AGAIN: &str = "Try again in a moment.";
 const NOT_SHOWN: &str = "The desktop's screen could not be shown.";
+const NOT_STARTED: &str = "The session could not be started.";
 
 /// How long a worker asked to end has before it is killed.
 const END_WAIT: Duration = Duration::from_secs(15);
@@ -921,6 +922,13 @@ impl Daemon {
                     format_args!("the session ended: {}", describe_status(status)),
                 );
                 w.phase = Phase::Done;
+                // Never run, or the child could not set itself up (126) or
+                // start its program (127): the next screen says so.
+                let never_ran = status == -1
+                    || (libc::WIFEXITED(status) && matches!(libc::WEXITSTATUS(status), 126 | 127));
+                if never_ran && self.login.greeter_away {
+                    self.login.notice = Some(w.entry.line(NOT_STARTED));
+                }
                 Next::Continue
             }
             FromWorker::Hold { .. } => Next::Continue,
@@ -1146,7 +1154,9 @@ impl Daemon {
 
     /// Once per turn of the main loop: a login attempt whose greeter was
     /// replaced (it crashed and the supervisor started another) is ended;
-    /// a running session is not touched.
+    /// a running session is not touched. The automatic login asks the
+    /// greeter nothing and goes on with the new one, unless none is shown
+    /// for want of a screen.
     pub(crate) fn login_check_greeter(&mut self) {
         let generation = self.supervisor.generation;
         if self.login.seen_generation != generation {
@@ -1158,8 +1168,12 @@ impl Daemon {
                 && !w.cancelled
                 && w.generation != generation
             {
-                log(WHO, "the greeter was replaced; the login attempt ends");
-                w.cancel();
+                if w.entry == Entry::Automatic && self.waiting.is_none() {
+                    w.generation = generation;
+                } else {
+                    log(WHO, "the greeter was replaced; the login attempt ends");
+                    w.cancel();
+                }
             }
         }
     }

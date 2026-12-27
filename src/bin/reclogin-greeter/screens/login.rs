@@ -495,11 +495,29 @@ pub(super) fn list_height(p: &Painter, v: &View) -> f32 {
     let pal = p.palette();
     let label_h = p.line_height(&Style::new(Face::Sans, 11.0, pal.text_muted).tracking(0.14));
     let rows = v.state.users.len() + usize::from(v.state.guest_offered) + 1;
-    label_h + 18.0 + 1.0 + rows as f32 * ROW_H
+    label_h + 18.0 + 1.0 + rows.min(rows_that_fit(p)) as f32 * ROW_H
+}
+
+/// How many rows of the list fit between the header and the footer.
+pub(super) fn rows_that_fit(p: &Painter) -> usize {
+    let pal = p.palette();
+    let label_h = p.line_height(&Style::new(Face::Sans, 11.0, pal.text_muted).tracking(0.14));
+    let room = HEIGHT - header_height(p) - FOOTER_H - (label_h + 18.0 + 1.0);
+    (room / ROW_H) as usize
+}
+
+/// The rows drawn of a list of `len` with room for `room`: all of them, or
+/// those around row `at`.
+pub(super) fn window(len: usize, room: usize, at: usize) -> std::ops::Range<usize> {
+    let shown = len.min(room);
+    let start = at.saturating_sub(shown / 2).min(len - shown);
+    start..start + shown
 }
 
 /// The label and the list: the users, the guest, "Other user…". Whichever
-/// row is chosen is drawn as chosen, and a focused list gets its ring.
+/// row is chosen is drawn as chosen, and a focused list gets its ring. When
+/// they do not all fit, the users and the guest move along with the chosen
+/// row and "Other user…" stays last.
 pub(super) fn draw_list(p: &mut Painter, v: &View, grid_top: f32) {
     let pal = p.palette();
     let sans = |size: f32, color| Style::new(Face::Sans, size, color);
@@ -518,7 +536,18 @@ pub(super) fn draw_list(p: &mut Painter, v: &View, grid_top: f32) {
         }
     };
     let mut row_top = list_top + 1.0;
+    let users = v.state.users.len();
+    let at = match &v.form.row {
+        Row::User(_) => v.form.chosen(v.state).map_or(0, |(i, _)| i),
+        Row::Guest => users,
+        Row::Other => users + 1,
+    };
+    let above_other = users + usize::from(v.state.guest_offered);
+    let shown = window(above_other, rows_that_fit(p).saturating_sub(1), at);
     for (i, user) in v.state.users.iter().enumerate() {
+        if !shown.contains(&i) {
+            continue;
+        }
         let is_chosen = v.form.row == Row::User(user.name.clone());
         user_row(
             p,
@@ -534,7 +563,7 @@ pub(super) fn draw_list(p: &mut Painter, v: &View, grid_top: f32) {
         p.hit(LEFT, row_top, LIST_W, ROW_H, Target::User(i));
         row_top += ROW_H;
     }
-    if v.state.guest_offered {
+    if v.state.guest_offered && shown.contains(&users) {
         let chosen = v.form.row == Row::Guest;
         let center = row_top + (ROW_H - 1.0) / 2.0;
         number_and_avatar_outline(p, center, None, chosen);

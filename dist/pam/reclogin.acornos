@@ -13,6 +13,9 @@
 # second call does nothing: pam_elogind leaves a process that is already in
 # a session alone.
 #
+# pam_keyinit gives the session a key store of its own, revoked when the
+# session closes.
+#
 # pam_loginuid sets the audit login uid, which Alpine's base files do not;
 # without it the audit rules that ask for one (auid) match nothing. Before
 # base-session, so that what that starts (pam_openrc's user services) has it
@@ -24,5 +27,6 @@ auth      include    base-auth
 account   include    base-account
 password  include    base-password
 session   optional   pam_loginuid.so
+-session  optional   pam_keyinit.so force revoke
 session   include    base-session
 -session  optional   pam_elogind.so
