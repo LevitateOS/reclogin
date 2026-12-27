@@ -2,8 +2,8 @@
 //!
 //! The greeter gets one thing: its end of the socket, as file descriptor 3
 //! (beside standard input from `/dev/null` and reclogind's own output and
-//! error). Its environment is empty except for the variable naming that
-//! descriptor, it has no supplementary groups, and it can never gain rights
+//! error). Its environment holds only the variable naming that descriptor and
+//! `LC_CTYPE`; it has no supplementary groups, and it can never gain rights
 //! (no-new-privileges). Its display and input handles come over the socket.
 //! The rest of its lock-down (no network, no capabilities, limits, a
 //! read-only view of its data through Landlock) is in [`crate::sandbox`],
@@ -34,6 +34,7 @@ use reclogin::wire::Channel;
 use serde::Serialize;
 use zeroize::Zeroizing;
 
+use crate::host;
 use crate::sandbox;
 use crate::{Daemon, Next, WHO};
 
@@ -312,6 +313,7 @@ pub fn start_with(program: &Path, account_name: &str, settings: &Settings) -> Re
     command
         .env_clear()
         .env(GREETER_SOCKET_ENV, GREETER_SOCKET_FD.to_string())
+        .env("LC_CTYPE", host::ctype_locale(Path::new(host::LOCALE_CONF)))
         .stdin(Stdio::null())
         .current_dir("/");
     if !settings.sandbox {

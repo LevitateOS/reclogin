@@ -3,8 +3,9 @@
 //!
 //! Every connected screen gets a mode and buffers. One of them is the
 //! primary: the first built-in panel (eDP, LVDS, DSI) if there is one, else
-//! the first connected screen in the kernel's order. It shows the login and
-//! gets the pointer. The others show a picture drawn once ([`Screen::show_other`]).
+//! the first connected screen in the kernel's order. While the lid is closed
+//! ([`Screen::set_lid`]) it is the first screen that is not built in, if one
+//! is connected. It shows the login and gets the pointer. The others show a picture drawn once ([`Screen::show_other`]).
 //!
 //! The kernel reports a plugged or removed screen by a uevent on a netlink
 //! socket, which the greeter cannot open (its lock-down refuses every new
@@ -184,6 +185,8 @@ pub struct Screen {
     primary: usize,
     /// The screens are switched off (idle).
     asleep: bool,
+    /// The laptop lid is closed, as last heard.
+    lid_closed: bool,
     /// Connected connectors that could not be used.
     failed: Vec<(connector::Handle, Edid)>,
     /// Since when no screen is connected.
@@ -197,6 +200,7 @@ impl Screen {
             outputs: Vec::new(),
             primary: 0,
             asleep: false,
+            lid_closed: false,
             failed: Vec::new(),
             gone_since: None,
         };
@@ -205,6 +209,12 @@ impl Screen {
             return Err(NoScreen.into());
         }
         Ok(screen)
+    }
+
+    /// The lid closed or opened; the next [`Screen::rescan`] chooses the
+    /// primary by it.
+    pub fn set_lid(&mut self, closed: bool) {
+        self.lid_closed = closed;
     }
 
     /// Whether no connected screen could be used (after a failed scan).
@@ -308,8 +318,13 @@ impl Screen {
         }
         self.outputs.sort_by_key(|o| o.order);
 
-        // The primary: the first built-in panel, else the first in order.
-        let primary = self.outputs.iter().position(Output::internal).unwrap_or(0);
+        // The primary: the first built-in panel (with the lid closed, the
+        // first screen that is not one), else the first in order.
+        let primary = self
+            .outputs
+            .iter()
+            .position(|o| o.internal() != self.lid_closed)
+            .unwrap_or(0);
         let new_primary = self.outputs[primary].connector;
         // Set up anew on the same connector it may have another size.
         let primary_changed = old_primary != Some(new_primary) || brought_up.contains(&new_primary);
@@ -508,6 +523,12 @@ impl Screen {
     /// fails on it is no failure.
     pub fn present(&mut self, frame: &Pixmap) -> Result<()> {
         match self.put(frame) {
+            // The display was taken away (a console switch) and reclogind's
+            // `Pause` is still on its way: the frame is drawn again on return.
+            Err(e) if not_master(&e) => {
+                self.pause();
+                Ok(())
+            }
             Err(_) if self.outputs[self.primary].lost => Ok(()),
             result => result,
         }
@@ -676,6 +697,13 @@ impl Screen {
         let card = &self.card;
         hide_cursor(card, &mut self.outputs[self.primary]);
     }
+}
+
+/// The kernel refuses mode setting to all but the display's master.
+fn not_master(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
 }
 
 /// Switch a connector's power on after its mode was set (legacy drivers do

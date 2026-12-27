@@ -15,7 +15,7 @@
 //! 1. every descriptor from 4 up is marked close-on-exec (0 to 2 are
 //!    standard input from `/dev/null` and reclogind's own output and error,
 //!    which go to the system log; 3 is the socket). The environment is
-//!    emptied by the caller. Always, even with `--no-sandbox`.
+//!    set by the caller. Always, even with `--no-sandbox`.
 //! 2. as root: a new, empty network namespace; core dumps off; limits on
 //!    processes and open files; the capability bounding set and the ambient
 //!    set cleared.
@@ -172,6 +172,7 @@ pub fn prepare(program: &Path, brand_dir: &Path) -> Prepared {
 ///   for fonts second);
 /// - keyboard layouts: `/usr/share/X11/xkb`, and `/etc/xkb` where
 ///   libxkbcommon looks for local additions;
+/// - the compose tables for two-press characters: `/usr/share/X11/locale`;
 /// - the clock's time zone: `/etc/localtime` and `/usr/share/zoneinfo`;
 /// - libinput's device list: `/dev/input` (listing only; the devices are
 ///   opened by reclogind), `/sys` and `/run/udev/data` (libinput's udev
@@ -191,6 +192,7 @@ fn allowed(program: &Path, brand_dir: &Path) -> Vec<(PathBuf, Access)> {
         (brand_dir.to_path_buf(), Access::Read),
         (brand_dir.join("..").join("fonts"), Access::Read),
         (PathBuf::from("/usr/share/X11/xkb"), Access::Read),
+        (PathBuf::from("/usr/share/X11/locale"), Access::Read),
         (PathBuf::from("/etc/xkb"), Access::Read),
         (PathBuf::from("/etc/localtime"), Access::Read),
         (PathBuf::from("/usr/share/zoneinfo"), Access::Read),

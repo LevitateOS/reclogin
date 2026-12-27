@@ -1,5 +1,5 @@
 //! No set-user-ID or set-group-ID file can be made by a guest session
-//! (`docs/reclogin-guest.md`, point 1; the independent review's finding 1).
+//! (`docs/reclogin-guest.md`, point 1).
 //!
 //! Why: a set-user-ID copy of a shell that belongs to uid 60600, left in a
 //! place the cleanup does not sweep (a folder another user opened to

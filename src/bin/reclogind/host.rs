@@ -32,6 +32,16 @@ pub fn booted_root(marker: &Path) -> Option<String> {
 /// The system's language for times: `LC_TIME`, else `LANG`, from
 /// `/etc/locale.conf` (both OSes write it there), else `C`.
 pub fn time_locale(locale_conf: &Path) -> String {
+    locale(locale_conf, &["LC_TIME", "LANG"])
+}
+
+/// The system's language for characters: `LC_CTYPE`, else `LANG`. The
+/// greeter combines accent keys as that language does.
+pub fn ctype_locale(locale_conf: &Path) -> String {
+    locale(locale_conf, &["LC_CTYPE", "LANG"])
+}
+
+fn locale(locale_conf: &Path, keys: &[&str]) -> String {
     let text = std::fs::read_to_string(locale_conf).unwrap_or_default();
     let value = |key: &str| {
         text.lines().find_map(|line| {
@@ -39,8 +49,8 @@ pub fn time_locale(locale_conf: &Path) -> String {
             (k.trim() == key).then(|| v.trim().trim_matches('"').to_string())
         })
     };
-    value("LC_TIME")
-        .or_else(|| value("LANG"))
+    keys.iter()
+        .find_map(|key| value(key))
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "C".into())
 }

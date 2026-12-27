@@ -303,6 +303,14 @@ impl Greeter {
                     return Ok(());
                 }
             }
+            // Looked at every time, not only when the descriptor is
+            // readable: what libinput says about a device as it is added
+            // (a closed lid) is queued without waking the poll.
+            if !self.paused {
+                for happening in self.input.read() {
+                    self.on_happening(happening);
+                }
+            }
             if self.dirty && !self.paused && !self.watch.asleep && self.screen.ready() {
                 self.draw()?;
             }
@@ -365,11 +373,6 @@ impl Greeter {
             if fds.len() > 3 && fds[3].revents != 0 {
                 self.input.add_new();
             }
-            if fds.len() > 2 && fds[2].revents != 0 {
-                for happening in self.input.read() {
-                    self.on_happening(happening);
-                }
-            }
             if let Some(happening) = self.input.repeat_now(Instant::now()) {
                 self.on_happening(happening);
             }
@@ -424,7 +427,16 @@ impl Greeter {
 
     fn on_message(&mut self, message: ToGreeter, _handles: Vec<OwnedFd>) -> Next {
         match message {
-            ToGreeter::State(state) => {
+            ToGreeter::State(mut state) => {
+                // reclogind names the first layout in every state: the one
+                // picked here stays while it is configured.
+                if state
+                    .layouts
+                    .iter()
+                    .any(|l| l.name == self.state.current_layout)
+                {
+                    state.current_layout = self.state.current_layout.clone();
+                }
                 if *state == self.state {
                     return Next::Continue;
                 }
@@ -513,6 +525,9 @@ impl Greeter {
                 self.form.close_question(&self.state);
                 self.input.suspend();
                 self.screen.pause();
+                // The lid may open while the input devices are let go, and
+                // only a closed one is reported when they are taken again.
+                self.screen.set_lid(false);
                 self.watch.paused();
                 return Next::Continue;
             }
@@ -538,6 +553,13 @@ impl Greeter {
     }
 
     fn on_happening(&mut self, happening: Happening) {
+        // Not the person's input: it wakes nothing by itself. The screens
+        // are looked at again at once.
+        if let Happening::Lid(closed) = happening {
+            self.screen.set_lid(closed);
+            self.watch.rescan_now();
+            return;
+        }
         let Some(happening) = self.admit(happening) else {
             self.dirty = true;
             return;
@@ -571,7 +593,7 @@ impl Greeter {
                 }
             }
             // Handled (and turned into presses) by `admit`.
-            Happening::Release | Happening::Touch(..) => {}
+            Happening::Release | Happening::Touch(..) | Happening::Lid(_) => {}
         }
         self.dirty = true;
     }
@@ -700,10 +722,16 @@ impl Greeter {
             .iter()
             .position(|l| l.name == self.state.current_layout)
             .unwrap_or(0);
-        let next = layouts[(at + 1) % layouts.len()].clone();
-        self.input.set_layout(&next);
-        self.state.current_layout = next.name.clone();
-        self.send(&ToDaemon::SetLayout { name: next.name });
+        // One that cannot be loaded is passed over.
+        for step in 1..layouts.len() {
+            let next = &layouts[(at + step) % layouts.len()];
+            if self.input.set_layout(next) {
+                let name = next.name.clone();
+                self.state.current_layout = name.clone();
+                self.send(&ToDaemon::SetLayout { name });
+                return;
+            }
+        }
     }
 
     fn act(&mut self, action: Action) {

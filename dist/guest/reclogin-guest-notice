@@ -15,14 +15,25 @@
 summary="Guest session"
 body="You are using a guest session. Everything here is deleted when you log out. Save what you want to keep on a USB drive."
 
-if command -v notify-send >/dev/null 2>&1; then
-    exec notify-send --app-name=reclogin --icon=dialog-information --expire-time=0 "$summary" "$body"
-fi
-if command -v gdbus >/dev/null 2>&1; then
-    exec gdbus call --session \
-        --dest org.freedesktop.Notifications \
-        --object-path /org/freedesktop/Notifications \
-        --method org.freedesktop.Notifications.Notify \
-        reclogin 0 dialog-information "$summary" "$body" '[]' '{}' 0 >/dev/null
-fi
+notify() {
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send --app-name=reclogin --icon=dialog-information --expire-time=0 "$summary" "$body"
+    elif command -v gdbus >/dev/null 2>&1; then
+        gdbus call --session \
+            --dest org.freedesktop.Notifications \
+            --object-path /org/freedesktop/Notifications \
+            --method org.freedesktop.Notifications.Notify \
+            reclogin 0 dialog-information "$summary" "$body" '[]' '{}' 0 >/dev/null
+    else
+        exit 0
+    fi
+}
+
+# Autostart may run before the desktop's notification service does: try again
+# every half second, for about 30 seconds.
+tries=0
+while ! notify 2>/dev/null && [ "$tries" -lt 59 ]; do
+    tries=$((tries + 1))
+    sleep 0.5
+done
 exit 0

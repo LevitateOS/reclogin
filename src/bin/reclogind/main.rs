@@ -4,7 +4,7 @@
 //! greeter, and starts the greeter with no rights. Logging in is `login`
 //! (one login at a time), done by a session worker per login (`worker`,
 //! `reclogind --session-worker`) that owns the PAM handle (`pam`) and the
-//! session (`session`). Later stages add, each in its own module: `xserver`
+//! session (`session`). The rest, each in its own module: `xserver`
 //! (X sessions), `logind` (who is logged in, power, bringing a session to
 //! the front, through the helper `reclogind --login-service`, `loginhelper`),
 //! `guest`, `autologin`. With no screen connected it waits (`waiting`).
@@ -80,7 +80,7 @@ Runs the login screen on console N (default 7). Must run as root.
                        is still in graphics mode, give it back and show console 1
 
 Exit status: 0 stopped on request, 1 an error, 2 bad arguments, 3 gave up
-after the greeter failed three times within a minute. No connected screen is
+after the greeter failed three times within three minutes. No connected screen is
 not a failure: reclogind waits for one.";
 
 fn options() -> Result<Option<Options>> {

@@ -1,4 +1,4 @@
-//! The guest account (`docs/reclogin-guest.md`, stage 7 of the plan).
+//! The guest account (`docs/reclogin-guest.md`).
 //!
 //! One fixed account, `guest`, uid and gid 60600, made by the installed
 //! tree's sysusers line, never at login. Its home is a fresh memory file
@@ -88,7 +88,7 @@ use crate::{Daemon, Next};
 
 const WHO: &str = "reclogind (guest)";
 
-/// The account (design point 1; owner's decision 6 for the number).
+/// The guest account (design point 1).
 pub const NAME: &str = "guest";
 pub const UID: libc::uid_t = 60600;
 pub const GID: libc::gid_t = 60600;
@@ -130,7 +130,7 @@ const HOLDER_LEN: usize = 32;
 /// Copied over the fresh home, in this order (design point 2, step 4).
 const DEFAULTS: [&str; 2] = ["/etc/skel", "/usr/share/reclogin/guest-home"];
 
-/// The home's size: a quarter of memory, at most 4 GiB (owner's decision 5).
+/// The home's size: a quarter of memory, at most 4 GiB.
 const HOME_CAP: u64 = 4 << 30;
 /// How long the uid sweep repeats before it gives up (design point 3).
 const SWEEP_FOR: Duration = Duration::from_secs(10);
@@ -140,8 +140,6 @@ const SWEEP_HELPER_WAIT: Duration = Duration::from_secs(3);
 const SWEEP_TRIES: u32 = 3;
 /// How long the removal walks of one cleanup, and its check, may take.
 const WALK_BUDGET: Duration = Duration::from_secs(30);
-/// How long the search for set-id files may take (at start only).
-const SETID_BUDGET: Duration = Duration::from_secs(60);
 /// How often one walk may begin again because a folder moved under it.
 const MAX_RESTARTS: u32 = 64;
 /// How long the copy of the defaults into the home may take.
@@ -1722,7 +1720,7 @@ fn walk_tree(
     top_all: bool,
     mode: Mode,
     mounts: &HashSet<Vec<u8>>,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Walk {
     let mut walk = Walk::default();
     let mut restarts = 0;
@@ -1749,7 +1747,7 @@ fn walk_tree(
             next: 0,
         }];
         loop {
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|t| Instant::now() >= t) {
                 walk.timed_out = true;
                 walk.failed += 1;
                 return walk;
@@ -1913,7 +1911,7 @@ fn shared_place(place: &str, mode: Mode, deadline: Instant) -> Walk {
         false,
         mode,
         &mount_points(),
-        deadline,
+        Some(deadline),
     )
 }
 
@@ -1943,7 +1941,7 @@ fn remove_path(path: &str, deadline: Instant) -> io::Result<()> {
             true,
             Mode::Remove,
             &mount_points(),
-            deadline,
+            Some(deadline),
         );
         if walk.failed > 0 {
             return Err(io::Error::other(format!(
@@ -1965,8 +1963,7 @@ fn remove_path(path: &str, deadline: Instant) -> io::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// set-id files of the guest (finding 1 of the review; the backstop behind
-// `nosetid.rs`)
+// set-id files of the guest (the backstop behind `nosetid.rs`)
 
 /// File systems never searched: the kernel's own and network ones (FUSE
 /// mounts of users are `nosuid` by force).
@@ -2018,9 +2015,8 @@ fn may_hold_setid(m: &Mount) -> bool {
 /// Search every mounted local file system that is written to and allows
 /// set-id programs for files and folders of uid 60600 with a set-id bit, and
 /// take the bits away. Each file system is walked once, from its mount
-/// point, staying on it; the whole search may take [`SETID_BUDGET`], and one
-/// that runs longer fails the check. The number of files fixed, or why the
-/// search did not finish.
+/// point, staying on it, however long that takes: Guest waits for it. The
+/// number of files fixed, or why the search did not finish clean.
 ///
 /// It runs only at `reclogind`'s start (in the cleanup child, so the screen
 /// is not held up; Guest is offered only after it finished clean). It walks
@@ -2030,11 +2026,10 @@ fn may_hold_setid(m: &Mount) -> bool {
 /// files made outside it (by an older reclogin, or a process the filter did
 /// not cover), found once per boot.
 fn strip_setid_everywhere() -> Result<usize, String> {
-    let deadline = Instant::now() + SETID_BUDGET;
     let mounts = mountinfo().map_err(|e| format!("the mounts cannot be read: {e}"))?;
     let points: HashSet<Vec<u8>> = mounts.iter().map(|m| m.point.clone()).collect();
     let mut seen = HashSet::new();
-    let (mut found, mut failed, mut timed_out) = (0, 0, false);
+    let (mut found, mut failed) = (0, 0);
     for m in mounts.iter().filter(|m| may_hold_setid(m)) {
         let dir = match open_dir(&m.point) {
             Ok(dir) => dir,
@@ -2057,21 +2052,12 @@ fn strip_setid_everywhere() -> Result<usize, String> {
             false,
             Mode::StripSetid,
             &points,
-            deadline,
+            None,
         );
         found += walk.found;
         failed += walk.failed;
-        if walk.timed_out {
-            timed_out = true;
-            break;
-        }
     }
-    if timed_out {
-        Err(format!(
-            "the search for set-id files of uid {UID} took over {} seconds",
-            SETID_BUDGET.as_secs()
-        ))
-    } else if failed > 0 {
+    if failed > 0 {
         Err(format!(
             "the search for set-id files of uid {UID} could not look at or fix {failed} things"
         ))

@@ -1,5 +1,7 @@
-//! Keyboard, pointer and touch through libinput, with every device opened
-//! by reclogind; keys through libxkbcommon with the system's layout.
+//! Keyboard, pointer, touch and the lid switch through libinput, with every
+//! device opened by reclogind; keys through libxkbcommon with the system's
+//! layout, and two-press characters through its compose table for the
+//! system's language (`LC_CTYPE`, which reclogind sets).
 //!
 //! libinput runs on its path back-end: the greeter lists `/dev/input/event*`
 //! (listing needs no rights) and adds each one; libinput's open requests go
@@ -17,8 +19,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use input::event::keyboard::{KeyState, KeyboardEventTrait};
 use input::event::pointer::{ButtonState, PointerEvent};
+use input::event::switch::{Switch, SwitchState};
 use input::event::touch::{TouchEvent, TouchEventPosition, TouchEventSlot};
-use input::event::{DeviceEvent, Event, EventTrait, KeyboardEvent};
+use input::event::{DeviceEvent, Event, EventTrait, KeyboardEvent, SwitchEvent};
 use input::{Libinput, LibinputInterface};
 use reclogin::log;
 use reclogin::protocol::Layout;
@@ -46,6 +49,8 @@ pub enum Happening {
     /// One finger on a touch screen: down, moved, up. The spot is in device
     /// pixels of the primary screen; for `Up` it is where the finger was.
     Touch(TouchPhase, f32, f32),
+    /// The laptop lid closed (true) or opened.
+    Lid(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,17 +77,59 @@ struct Keyboard {
     context: xkb::Context,
     state: xkb::State,
     caps: bool,
+    /// Characters made with two presses (an accent, then a letter). None
+    /// when the system has no compose table.
+    compose: Option<xkb::compose::State>,
 }
 
 impl Keyboard {
     fn new(layout: Option<&Layout>) -> Result<Keyboard> {
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-        let state = xkb::State::new(&Keyboard::keymap(&context, layout)?);
+        // A layout that does not exist must not take the login screen away.
+        let keymap = Keyboard::keymap(&context, layout).or_else(|e| {
+            log(WHO, format_args!("{e:#}; using us"));
+            Keyboard::keymap(&context, None)
+        })?;
+        let state = xkb::State::new(&keymap);
+        let compose = Keyboard::compose(&context);
         Ok(Keyboard {
             context,
             state,
             caps: false,
+            compose,
         })
+    }
+
+    fn compose(context: &xkb::Context) -> Option<xkb::compose::State> {
+        const FALLBACK: &str = "en_US.UTF-8";
+        let table = |locale: &str| {
+            xkb::compose::Table::new_from_locale(
+                context,
+                locale.as_ref(),
+                xkb::compose::COMPILE_NO_FLAGS,
+            )
+        };
+        let locale = std::env::var("LC_CTYPE").unwrap_or_default();
+        let lower = locale.to_ascii_lowercase();
+        let utf8 = lower.contains("utf-8") || lower.contains("utf8");
+        let found = table(if utf8 { &locale } else { FALLBACK }).or_else(|()| table(FALLBACK));
+        match found {
+            Ok(table) => Some(xkb::compose::State::new(
+                &table,
+                xkb::compose::STATE_NO_FLAGS,
+            )),
+            Err(()) => {
+                log(WHO, "no compose table: accent keys do not combine");
+                None
+            }
+        }
+    }
+
+    /// Forget a half-typed two-press character.
+    fn reset_compose(&mut self) {
+        if let Some(compose) = &mut self.compose {
+            compose.reset();
+        }
     }
 
     fn keymap(context: &xkb::Context, layout: Option<&Layout>) -> Result<xkb::Keymap> {
@@ -108,13 +155,19 @@ impl Keyboard {
         .with_context(|| format!("compiling the keyboard layout {l}({v})"))
     }
 
-    fn set_layout(&mut self, layout: &Layout) {
+    /// False, and the old layout stays, when this one cannot be loaded.
+    fn set_layout(&mut self, layout: &Layout) -> bool {
         match Keyboard::keymap(&self.context, Some(layout)) {
             Ok(keymap) => {
                 self.state = xkb::State::new(&keymap);
                 self.caps = false;
+                self.reset_compose();
+                true
             }
-            Err(e) => log(WHO, format_args!("{e:#}")),
+            Err(e) => {
+                log(WHO, format_args!("{e:#}"));
+                false
+            }
         }
     }
 
@@ -134,6 +187,28 @@ impl Keyboard {
         let ctrl = self
             .state
             .mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE);
+        if let Some(compose) = self.compose.as_mut().filter(|_| !ctrl) {
+            // Modifiers are ignored by the table: Shift between the two
+            // presses does not end the sequence.
+            if compose.feed(sym.into()) == xkb::compose::FeedResult::Accepted {
+                match compose.status() {
+                    xkb::compose::Status::Composing => return (None, false),
+                    xkb::compose::Status::Composed => {
+                        let text = compose.utf8();
+                        compose.reset();
+                        let key = text.and_then(|t| t.chars().next()).map(Key::Char);
+                        return (key, false);
+                    }
+                    // No such character: both presses are dropped, as in
+                    // the desktop.
+                    xkb::compose::Status::Cancelled => {
+                        compose.reset();
+                        return (None, false);
+                    }
+                    xkb::compose::Status::Nothing => {}
+                }
+            }
+        }
         let key = match sym {
             xkb::keysyms::KEY_Return | xkb::keysyms::KEY_KP_Enter => Some(Key::Enter),
             xkb::keysyms::KEY_Tab => Some(Key::Tab),
@@ -344,19 +419,28 @@ impl Input {
         self.arrivals.as_ref().map_or(-1, |a| a.0.as_raw_fd())
     }
 
-    pub fn set_layout(&mut self, layout: &Layout) {
-        self.keyboard.set_layout(layout);
+    /// False, and the old layout stays, when this one cannot be loaded.
+    pub fn set_layout(&mut self, layout: &Layout) -> bool {
+        let set = self.keyboard.set_layout(layout);
         self.layout_serial = self.layout_serial.wrapping_add(1);
+        set
     }
 
     /// The display left: let go of every device (reclogind has revoked them).
     pub fn suspend(&mut self) {
         self.libinput.suspend();
+        // What libinput says about this is taken in now: the keys still held
+        // (Ctrl+Alt of a console switch) are released in the keyboard state,
+        // and the devices are no longer `known`, so `add_new` takes those
+        // that `resume` could not bring back.
+        let _ = self.read();
+        self.keyboard.reset_compose();
         self.repeat = None;
         self.touch = None;
     }
 
-    /// The display is back: open the devices again.
+    /// The display is back: open the devices again. libinput says again that
+    /// the lid is closed, if it is.
     pub fn resume(&mut self) {
         if self.libinput.resume().is_err() {
             log(WHO, "reopening the input devices failed");
@@ -467,6 +551,11 @@ impl Input {
                     if let Some((_, (x, y))) = self.touch.take() {
                         out.push(Happening::Touch(TouchPhase::Up, x, y));
                     }
+                }
+                Event::Switch(SwitchEvent::Toggle(toggle))
+                    if toggle.switch() == Some(Switch::Lid) =>
+                {
+                    out.push(Happening::Lid(toggle.switch_state() == SwitchState::On));
                 }
                 _ => {}
             }

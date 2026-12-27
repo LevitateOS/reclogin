@@ -1,4 +1,4 @@
-//! The X server of an X session (stage 3), in the session worker.
+//! The X server of an X session, in the session worker.
 //!
 //! After the PAM session is open and the console handed to the user,
 //! [`start`] starts the system's X server as the user on that console, with

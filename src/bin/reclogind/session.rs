@@ -1,8 +1,8 @@
 //! Starting and ending a desktop session, in the session worker, after PAM
 //! accepted the person.
 //!
-//! The order (see `README.md`, "What a login does"): the console is handed
-//! to the user, the PAM session is opened with the console and seat in the
+//! The order (see `docs/how-it-works.md`, "What a login does"): the console is
+//! handed to the user, the PAM session is opened with the console and seat in the
 //! PAM environment (the login service's PAM module reads them), `reclogind`
 //! shows that console, and then the desktop's process is forked: a session
 //! of its own with the console as its controlling terminal and standard

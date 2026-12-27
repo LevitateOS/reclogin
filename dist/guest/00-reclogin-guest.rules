@@ -4,9 +4,8 @@
 // answer wins, so a rule read earlier that says yes to "active local" users
 // would decide for the guest. reclogind offers the guest only while this file
 // is read first (setting guest_rules_check in /etc/reclogin.conf).
-// docs/reclogin-guest.md, point 1, "What the guest may and may not do", and
-// the owner's decisions 3 (no new WiFi) and 4 (USB drives: mount, unmount,
-// eject only).
+// docs/reclogin-guest.md, point 1, "What the guest may and may not do": no new
+// WiFi networks; USB drives can be mounted, unmounted and ejected only.
 //
 // An allow list. For a subject whose user is `guest`, the actions below are
 // allowed while the guest's session is local and the one in front; every
@@ -24,12 +23,12 @@
 // with Recipe (no rights needed).
 
 var RECLOGIN_GUEST_ALLOWED = {
-    // Removable drives (decision 4; point 1 "Removable drives").
+    // Removable drives (point 1 "Removable drives").
     "org.freedesktop.udisks2.filesystem-mount": true,       // mount a removable drive
     "org.freedesktop.udisks2.eject-media": true,            // eject it
     "org.freedesktop.udisks2.power-off-drive": true,        // power it off before unplugging
 
-    // Existing network connections only (decision 3; point 1 "Network").
+    // Existing network connections only (point 1 "Network").
     "org.freedesktop.NetworkManager.network-control": true, // switch existing connections on and off
     "org.freedesktop.NetworkManager.wifi.scan": true,       // see which known networks are near
 

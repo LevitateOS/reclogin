@@ -1,4 +1,4 @@
-//! Automatic login (`docs/reclogin.md`, decision 2; stage 6 of the plan).
+//! Automatic login (`docs/reclogin.md`).
 //!
 //! `/etc/reclogin.conf` names an account (or `guest`) in `autologin` and,
 //! optionally, a session in `autologin_session`. At `reclogind`'s start, and

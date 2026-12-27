@@ -55,8 +55,8 @@ use crate::logind::{FromHelper, SeatSession, ToHelper, View, SOCKET_FD};
 
 const WHO: &str = "reclogind (login service)";
 
-/// The system bus, where the try showed it is on both systems (on
-/// LevitateOS `/var/run` is not a link to `/run`).
+/// The system bus. The same path on both systems (on LevitateOS `/var/run`
+/// is not a link to `/run`).
 const BUS_ADDRESS: &str = "unix:path=/run/dbus/system_bus_socket";
 const SERVICE: &str = "org.freedesktop.login1";
 const MANAGER_PATH: &str = "/org/freedesktop/login1";
@@ -369,6 +369,9 @@ fn serve(channel: &Channel) -> io::Result<()> {
                         if paused && !on {
                             force = true;
                             next_read = Instant::now();
+                            // Reported even when nothing changed:
+                            // reclogind waits for it.
+                            last = None;
                         }
                         paused = on;
                         if paused {

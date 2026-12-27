@@ -11,8 +11,8 @@
 //! returning to a running session; [`shutdown`] is the question before a
 //! restart or shut down while others are logged in. [`keyboard`] is the login
 //! with the on-screen keyboard open; [`second`] is what the screens other than
-//! the primary one show. Later stages add the text-login fallback beside them. The open session menu is drawn over
-//! whichever screen it belongs to.
+//! the primary one show. The open session menu is drawn over whichever screen
+//! it belongs to.
 
 pub mod conversation;
 pub mod keyboard;

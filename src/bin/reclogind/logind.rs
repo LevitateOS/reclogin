@@ -57,7 +57,7 @@ pub const SOCKET_FD: i32 = 3;
 /// What the helper starts with (it needs nothing but the bus socket).
 const HELPER_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// How long start-up waits for the helper's first report.
+/// How long start-up, and the return after a session, wait for a report.
 const FIRST_REPORT: Duration = Duration::from_secs(2);
 /// A helper that lived this long starts its next back-off from the least.
 const LIVED_WELL: Duration = Duration::from_secs(60);
@@ -668,6 +668,43 @@ impl Daemon {
                     ok: false,
                     text: "The session did not come to the front.".into(),
                 });
+            }
+        }
+        Next::Continue
+    }
+
+    /// A session is over: the paused helper reads again, and its report is
+    /// waited for (at most [`FIRST_REPORT`]), so that the list held is not
+    /// the one from before the session.
+    pub(crate) fn logind_resume(&mut self) -> Next {
+        // What was sent before is read first.
+        if let Next::Stop = self.on_logind() {
+            return Next::Stop;
+        }
+        self.logind.set_paused(false);
+        self.logind.refresh();
+        let deadline = Instant::now() + FIRST_REPORT;
+        while let Some(helper) = &self.logind.helper {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let ms = left.as_millis() as i32;
+            if left.is_zero() || !matches!(helper.channel.wait_readable(ms + 1), Ok(true)) {
+                log(WHO, "no fresh report from the login service; going on");
+                break;
+            }
+            match self.logind.receive() {
+                Received::Report(changed) => {
+                    if changed {
+                        return self.view_changed();
+                    }
+                    break;
+                }
+                Received::Done { request, ok, text } => {
+                    if let Next::Stop = self.on_done(request, ok, text) {
+                        return Next::Stop;
+                    }
+                }
+                Received::Nothing => {}
+                Received::Gone => return self.logind_lost(),
             }
         }
         Next::Continue

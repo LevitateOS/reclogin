@@ -12,7 +12,7 @@
 //!   offered only when its polkit rule is read before every other rule file
 //!   (`reclogind`'s `guest.rs`, "the polkit order");
 //! - `idle_seconds`: switch the display off after this many seconds without
-//!   input; `0` never.
+//!   input; `0` never; 600 when unset.
 //!
 //! Unknown keys and unreadable values are reported and ignored: a mistake in
 //! the file must never keep the login screen from starting.
@@ -29,7 +29,7 @@ pub struct Config {
     /// `false` only by `guest_rules_check = off`: the guest is offered even
     /// when another polkit rule file is read before the guest's.
     pub guest_rules_check: bool,
-    /// `None`: not set, the system's own idle setting applies.
+    /// `None`: not set, `reclogind` uses 600.
     pub idle_seconds: Option<u64>,
 }
 

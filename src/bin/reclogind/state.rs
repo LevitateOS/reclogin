@@ -80,11 +80,14 @@ pub fn read(config: &Config, login: &View) -> State {
             })
             .collect(),
         clock_24h: host::clock_24h(&host::time_locale(Path::new(host::LOCALE_CONF))),
-        idle_seconds: config.idle_seconds,
+        idle_seconds: config.idle_seconds.or(Some(IDLE_SECONDS)),
     };
     fit(&mut state);
     state
 }
+
+/// The screens go off after this long when `idle_seconds` is not set.
+const IDLE_SECONDS: u64 = 600;
 
 /// The most users listed (more can still log in through "Other user…").
 pub const USERS_MAX: usize = 100;

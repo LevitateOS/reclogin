@@ -12,9 +12,9 @@
 # SIGTERM, SIGINT and SIGHUP on, and starts a crashed reclogind again, at
 # most three starts within a minute, as reclogin.service does. Not after
 # status 3: reclogind restarts a crashed greeter itself, and after three
-# failures within a minute it exits with that status and must stay stopped so
-# the machine stays on its text logins. supervise-daemon cannot leave out a
-# respawn for one exit status, so the wrapper does it.
+# failures within three minutes it exits with that status and must stay
+# stopped so the machine stays on its text logins. supervise-daemon cannot
+# leave out a respawn for one exit status, so the wrapper does it.
 
 description="reclogin login screen"
 

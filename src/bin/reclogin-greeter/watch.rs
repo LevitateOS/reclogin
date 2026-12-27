@@ -60,6 +60,11 @@ impl Watch {
         }
     }
 
+    /// The connectors are looked at on the next turn of the loop.
+    pub fn rescan_now(&mut self) {
+        self.rescan_at = Instant::now();
+    }
+
     /// The display left (a console switch): nothing is switched off any more.
     pub fn paused(&mut self) {
         self.asleep = false;
@@ -115,7 +120,7 @@ impl Greeter {
                 self.dirty = true;
                 None
             }
-            Happening::CapsLock(_) => Some(happening),
+            Happening::CapsLock(_) | Happening::Lid(_) => Some(happening),
         }
     }
 

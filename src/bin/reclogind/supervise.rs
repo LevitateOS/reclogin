@@ -14,7 +14,7 @@
 //!   (`GREETER_EXIT_NO_SCREEN`, or `GREETER_EXIT_NO_MODE` with the screen
 //!   unplugged meanwhile) is not counted, and reclogind waits for a screen
 //!   (`waiting.rs`).
-//! - Three such failures within sixty seconds: reclogind gives up. It says
+//! - Three such failures within three minutes: reclogind gives up. It says
 //!   why in the system log and on standard error, gives the display up,
 //!   restores the console, writes one line on console 1, shows console 1
 //!   (where a text login waits) and exits with [`GAVE_UP`].
@@ -62,7 +62,9 @@ use crate::{Daemon, Next, WHO};
 pub const GAVE_UP: u8 = 3;
 /// Failures within [`WINDOW`] that make reclogind give up.
 const FAILURES: usize = 3;
-const WINDOW: Duration = Duration::from_secs(60);
+/// Long enough for [`FAILURES`] greeters that each take their full minute
+/// to be found not ready (`greeter.rs`).
+const WINDOW: Duration = Duration::from_secs(180);
 /// How long a greeter that is going has to exit by itself before it is killed.
 const EXIT_WITHIN: Duration = Duration::from_millis(500);
 /// Where the text login waits after giving up.
@@ -129,7 +131,7 @@ impl Supervisor {
     }
 
     /// Note one failure. Returns the reason to give up with when it is the
-    /// third within a minute.
+    /// third within three minutes.
     pub(crate) fn record(&mut self, what: &str) -> Option<String> {
         let now = Instant::now();
         while self
@@ -143,7 +145,7 @@ impl Supervisor {
         let count = self.failures.len();
         log(
             WHO,
-            format_args!("the greeter {what} ({count} of {FAILURES} within a minute)"),
+            format_args!("the greeter {what} ({count} of {FAILURES} within three minutes)"),
         );
         (count >= FAILURES).then(|| what.to_string())
     }
@@ -230,7 +232,7 @@ impl Supervisor {
 impl Daemon {
     /// The greeter exited, closed its socket or cannot be reached. Unless
     /// reclogind made it go, or it went for want of a screen, that is a
-    /// failure: start a new one, or give up after the third within a minute.
+    /// failure: start a new one, or give up after the third within three minutes.
     pub(crate) fn greeter_gone(&mut self, what: &str) -> Next {
         if self.supervisor.stopped == Some(self.greeter.child.id()) {
             return Next::Continue;
@@ -342,7 +344,8 @@ pub fn give_up(
     reason: &str,
     missing: Option<&str>,
 ) -> ! {
-    let text = format!("the login screen failed three times within a minute, giving up: {reason}");
+    let text =
+        format!("the login screen failed three times within three minutes, giving up: {reason}");
     log(WHO, &text);
     system_log(&text);
     inputs.revoke_all();
@@ -351,9 +354,9 @@ pub fn give_up(
     console.restore();
     let line = match missing {
         Some(missing) => format!(
-            "The login screen stopped: it failed to start three times within a minute ({missing}). Log in here."
+            "The login screen stopped: it failed to start three times within three minutes ({missing}). Log in here."
         ),
-        None => "The login screen stopped: it failed to start three times within a minute. Log in here."
+        None => "The login screen stopped: it failed to start three times within three minutes. Log in here."
             .to_string(),
     };
     if let Err(e) = write_on_console(FALLBACK_CONSOLE, &line) {

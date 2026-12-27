@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+repository = "https://github.com/LevitateOS/reclogin"
 description = "One login screen for LevitateOS and AcornOS, in Rust"
 
 [lib]

@@ -956,6 +956,20 @@ impl Daemon {
         if !exited {
             return Next::Continue;
         }
+        // What it sent before it ended (why a login failed, say) is read
+        // first: its exit can be seen before its messages are.
+        while let Some((message, handles)) = self
+            .login
+            .worker
+            .as_ref()
+            .and_then(|w| w.channel.as_ref())
+            .filter(|channel| matches!(channel.wait_readable(0), Ok(true)))
+            .and_then(|channel| channel.recv::<FromWorker>().ok().flatten())
+        {
+            if let Next::Stop = self.on_worker_message(message, handles) {
+                return Next::Stop;
+            }
+        }
         let w = self.login.worker.take().expect("checked above");
         self.worker_exited(w)
     }
@@ -1035,13 +1049,14 @@ impl Daemon {
         if !self.login.greeter_away {
             return Next::Continue;
         }
+        // While the greeter still counts as away: who is logged in, read
+        // again, decides below and goes to the new greeter.
+        if let Next::Stop = self.logind_resume() {
+            return Next::Stop;
+        }
         self.login.greeter_away = false;
         self.login.chosen = None;
         let ended = self.login.ended_console.take();
-        // Resume the login-service helper and ask for a fresh view so the
-        // session that just ended is not marked on the new screen.
-        self.logind.set_paused(false);
-        self.logind.refresh();
         let screen = self.find_screen();
         let mut shown_now =
             screen && matches!(vt_state(), Ok(s) if u32::from(s.v_active) == self.console.number);
