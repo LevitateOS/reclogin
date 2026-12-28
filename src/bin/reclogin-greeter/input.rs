@@ -27,9 +27,9 @@ use reclogin::log;
 use reclogin::protocol::Layout;
 use xkbcommon::xkb;
 
-use crate::form::Key;
+use reclogin::ui::form::Key;
 use crate::link::Link;
-use crate::osk::Table;
+use reclogin::ui::osk::Table;
 
 const WHO: &str = "reclogin-greeter";
 const BTN_LEFT: u32 = 0x110;
@@ -221,6 +221,7 @@ impl Keyboard {
             xkb::keysyms::KEY_Escape => Some(Key::Escape),
             xkb::keysyms::KEY_Up => Some(Key::Up),
             xkb::keysyms::KEY_Down => Some(Key::Down),
+            xkb::keysyms::KEY_F1 => Some(Key::ToggleFallback),
             s if (xkb::keysyms::KEY_XF86Switch_VT_1..=xkb::keysyms::KEY_XF86Switch_VT_12)
                 .contains(&s) =>
             {
@@ -247,13 +248,64 @@ impl Keyboard {
     }
 }
 
+/// Extract an on-screen keyboard [`Table`] from a compiled `xkb::Keymap`.
+pub fn table_from_keymap(keymap: &xkb::Keymap) -> Table {
+    use reclogin::ui::osk::{Cell, ROW_LEN, ROW_START};
+    let level = |code: u32, level: u32| -> Option<char> {
+        let key = xkb::Keycode::new(code + 8);
+        if level >= keymap.num_levels_for_key(key, 0) {
+            return None;
+        }
+        let sym = *keymap.key_get_syms_by_level(key, 0, level).first()?;
+        let text = xkb::keysym_to_utf8(sym);
+        let mut chars = text.chars();
+        let c = chars.next()?;
+        (chars.next().is_none() && !c.is_control() && c != '\0').then_some(c)
+    };
+    let (mut third, mut symbols) = (0, 0);
+    let rows: [Vec<Cell>; 4] = std::array::from_fn(|r| {
+        (0..ROW_LEN[r])
+            .map(|i| {
+                let code = ROW_START[r] + i as u32;
+                let mut cell = Cell {
+                    levels: [
+                        level(code, 0),
+                        level(code, 1),
+                        level(code, 2),
+                        level(code, 3),
+                    ],
+                };
+                if r == 0 {
+                    let digit = char::from_digit((i as u32 + 1) % 10, 10);
+                    let is_digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+                    if !is_digit(cell.levels[0]) && is_digit(cell.levels[1]) {
+                        cell.levels = [
+                            cell.levels[1],
+                            cell.levels[0],
+                            cell.levels[2],
+                            cell.levels[3],
+                        ];
+                    } else if cell.levels[0].is_none() {
+                        cell.levels[0] = digit;
+                    }
+                } else if let Some(c) = cell.levels[2] {
+                    third += 1;
+                    symbols += usize::from(!c.is_alphabetic());
+                }
+                cell
+            })
+            .collect()
+    });
+    Table::from_cells(rows, symbols >= 14 && symbols * 4 >= third * 3)
+}
+
 /// The keys of a layout for the on-screen keyboard, from a keymap compiled
 /// here (for `--render-png`, which has no input). The plain US keys when the
 /// layout does not compile.
 pub fn table_for(layout: Option<&Layout>) -> Table {
     let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
     match Keyboard::keymap(&context, layout) {
-        Ok(keymap) => Table::from_keymap(&keymap),
+        Ok(keymap) => table_from_keymap(&keymap),
         Err(_) => Table::plain_us(),
     }
 }
@@ -410,7 +462,7 @@ impl Input {
 
     /// What the keys of the current layout give, for the on-screen keyboard.
     pub fn key_table(&self) -> Table {
-        Table::from_keymap(&self.keyboard.state.get_keymap())
+        table_from_keymap(&self.keyboard.state.get_keymap())
     }
 
     pub fn fd(&self) -> RawFd {

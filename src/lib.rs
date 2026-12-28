@@ -14,7 +14,9 @@
 
 pub mod brand;
 pub mod config;
+pub mod page;
 pub mod protocol;
+pub mod ui;
 pub mod wire;
 
 /// Prefix every log line with the program's name. Never pass a secret here.

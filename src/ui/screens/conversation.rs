@@ -14,10 +14,10 @@ use super::login::{
     FIELD_H, FIELD_W, FOOTER_H, FORM_W, FORM_X, HEIGHT, LEFT, LIST_W, ROW_H, TOP,
 };
 use super::Target;
-use crate::form::{Answered, Focus};
-use crate::paint::icons;
-use crate::paint::text::{Face, Style};
-use crate::paint::Painter;
+use crate::ui::form::{Answered, Focus};
+use crate::ui::paint::icons;
+use crate::ui::paint::text::{Face, Style};
+use crate::ui::paint::Painter;
 
 const MESSAGES_W: f32 = 640.0;
 const BACK_H: f32 = 48.0;
@@ -103,7 +103,7 @@ pub fn draw(p: &mut Painter, v: &View) {
         user_row(p, row_top, Some(i), &user.real_name, user.logged_in, true);
     } else {
         // A name typed under "Other user…".
-        let name = crate::form::clean_user_name(&v.form.user_name);
+        let name = crate::ui::form::clean_user_name(&v.form.user_name);
         user_row(p, row_top, None, &name, false, true);
     }
     let back_top = row_top + ROW_H;

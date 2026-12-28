@@ -11,9 +11,9 @@ use super::login::{
     HEIGHT, LEFT, LIST_W, TOP,
 };
 use super::{Screen, Target};
-use crate::form::Focus;
-use crate::paint::text::{Face, Style};
-use crate::paint::Painter;
+use crate::ui::form::Focus;
+use crate::ui::paint::text::{Face, Style};
+use crate::ui::paint::Painter;
 
 pub fn draw(p: &mut Painter, v: &View) {
     let pal = p.palette();
@@ -123,10 +123,10 @@ pub(super) fn user_name_field(p: &mut Painter, v: &View, top: f32) {
 
 /// "No account on this computer is listed here." and what to do about it.
 struct Note {
-    title: crate::paint::Laid,
-    body: crate::paint::Laid,
-    keys: Vec<crate::paint::Laid>,
-    after: crate::paint::Laid,
+    title: crate::ui::paint::Laid,
+    body: crate::ui::paint::Laid,
+    keys: Vec<crate::ui::paint::Laid>,
+    after: crate::ui::paint::Laid,
     key_h: f32,
     height: f32,
 }

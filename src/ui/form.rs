@@ -1,7 +1,7 @@
 //! What the person has chosen, typed and focused on the login screen, and
 //! how keys and clicks change it. No drawing and no devices here.
 
-use reclogin::protocol::{LoggedIn, MessageKind, PowerAction, PromptKind, State, User, Who};
+use crate::protocol::{LoggedIn, MessageKind, PowerAction, PromptKind, State, User, Who};
 use zeroize::{Zeroize, Zeroizing};
 
 /// The longest password accepted, in characters. With at most four bytes a
@@ -63,6 +63,8 @@ pub enum Key {
     Escape,
     /// Ctrl+Alt+F1 to F12.
     Console(u32),
+    /// F1: toggle between personalized Agent Page and built-in login screen.
+    ToggleFallback,
 }
 
 /// What a key or click asks the program to do beyond changing the form.
@@ -196,7 +198,7 @@ pub struct Form {
     /// since the screen is not shown any more).
     pub returning: bool,
     /// The on-screen keyboard.
-    pub keyboard: crate::osk::Osk,
+    pub keyboard: super::osk::Osk,
 }
 
 impl Form {
@@ -217,7 +219,7 @@ impl Form {
             question: None,
             question_people: Vec::new(),
             returning: false,
-            keyboard: crate::osk::Osk::default(),
+            keyboard: super::osk::Osk::default(),
         };
         form.row = form.first_row(state);
         form.session = form.default_session(state);

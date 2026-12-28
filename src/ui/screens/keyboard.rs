@@ -11,7 +11,7 @@
 //! session picker (no room in the design), the power question (that screen
 //! hides the keyboard), the guest and return screens (no field).
 
-use reclogin::brand::Rgb;
+use crate::brand::Rgb;
 
 use super::login::{
     draw_lines, form_lines, layout_label, line_heights, password_field, user_row, View, FIELD_H,
@@ -19,11 +19,11 @@ use super::login::{
 };
 use super::other::user_name_field;
 use super::{Screen, Target};
-use crate::form::Focus;
-use crate::osk::{KeyId, Shift};
-use crate::paint::icons;
-use crate::paint::text::{Face, Style};
-use crate::paint::Painter;
+use crate::ui::form::Focus;
+use crate::ui::osk::{KeyId, Shift};
+use crate::ui::paint::icons;
+use crate::ui::paint::text::{Face, Style};
+use crate::ui::paint::Painter;
 
 const KEY_H: f32 = 56.0;
 const KEY_GAP: f32 = 8.0;

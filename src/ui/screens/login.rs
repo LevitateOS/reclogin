@@ -2,13 +2,13 @@
 //! `Acorn.dc.html`). Every position and size below is the design's, in
 //! 1920×1080 units; colours and names come from the brand and the state.
 
-use reclogin::protocol::{MessageKind, PowerAction, PromptKind, State};
+use crate::protocol::{MessageKind, PowerAction, PromptKind, State};
 
 use super::{Clock, Target};
-use crate::form::{Focus, Form, Row};
-use crate::paint::icons::{self, Icon};
-use crate::paint::text::{Face, Style};
-use crate::paint::Painter;
+use crate::ui::form::{Focus, Form, Row};
+use crate::ui::paint::icons::{self, Icon};
+use crate::ui::paint::text::{Face, Style};
+use crate::ui::paint::Painter;
 
 /// The content box inside the frame art.
 pub(super) const LEFT: f32 = 250.0;
@@ -115,7 +115,7 @@ pub(super) enum Line {
 pub(super) fn message_look(
     p: &Painter,
     kind: MessageKind,
-) -> (reclogin::brand::Rgb, Option<&'static Icon>) {
+) -> (crate::brand::Rgb, Option<&'static Icon>) {
     let pal = p.palette();
     match kind {
         MessageKind::Error => (pal.bad, Some(&icons::ALERT)),
@@ -254,7 +254,7 @@ fn number_and_avatar_outline(p: &mut Painter, center: f32, number: Option<usize>
     }
 }
 
-fn name_text_at(p: &mut Painter, name: &str, center: f32, color: reclogin::brand::Rgb, room: f32) {
+fn name_text_at(p: &mut Painter, name: &str, center: f32, color: crate::brand::Rgb, room: f32) {
     let style = Style::new(Face::Serif, 27.0, color).tracking(-0.01);
     let laid = p.lay(&[(name, style)], Some(room), true);
     p.put(&laid, LEFT + 98.0, center - laid.height / 2.0);
@@ -402,7 +402,7 @@ pub(super) fn password_field(p: &mut Painter, v: &View, top: f32) {
 pub(super) fn notice_line(
     p: &mut Painter,
     text: &str,
-    color: reclogin::brand::Rgb,
+    color: crate::brand::Rgb,
     icon: Option<&Icon>,
     top: f32,
     height: f32,
@@ -591,7 +591,7 @@ pub(super) fn draw_list(p: &mut Painter, v: &View, grid_top: f32) {
             if chosen { pal.text } else { pal.text_secondary },
             LIST_W,
         );
-        if crate::form::guest_running(v.state) {
+        if crate::ui::form::guest_running(v.state) {
             logged_in_mark(p, center);
         } else if !chosen {
             let note = p.lay(
@@ -782,9 +782,9 @@ pub(super) fn session_menu(p: &mut Painter, v: &View, menu: Menu) {
 }
 
 /// `a` moved `t` of the way to `b`.
-fn mix(a: reclogin::brand::Rgb, b: reclogin::brand::Rgb, t: f32) -> reclogin::brand::Rgb {
+fn mix(a: crate::brand::Rgb, b: crate::brand::Rgb, t: f32) -> crate::brand::Rgb {
     let part = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
-    reclogin::brand::Rgb(part(a.0, b.0), part(a.1, b.1), part(a.2, b.2))
+    crate::brand::Rgb(part(a.0, b.0), part(a.1, b.1), part(a.2, b.2))
 }
 
 /// The keyboard icon and the configured layouts: with one it is a plain

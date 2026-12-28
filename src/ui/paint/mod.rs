@@ -6,17 +6,18 @@ pub mod svgpath;
 pub mod text;
 
 use anyhow::{Context, Result};
-use reclogin::brand::{Brand, Palette, Rgb};
+use crate::brand::{Brand, Palette, Rgb};
 use tiny_skia::{
     FillRule, FilterQuality, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, PixmapPaint,
     Rect, Stroke, StrokeDash, Transform,
 };
 
-use crate::screens::Target;
-use crate::WHO;
+use super::screens::Target;
+use crate::log;
 use icons::{Icon, Shape};
-use reclogin::log;
 use text::{Block, Style, Text};
+
+const WHO: &str = "reclogin-ui";
 
 /// The design's size; everything is laid out in these units.
 pub const DESIGN_W: f32 = 1920.0;
@@ -108,6 +109,19 @@ impl Look {
             scale,
             ox,
             oy,
+            hits: Vec::new(),
+        }
+    }
+
+    /// Begin painting in raw device-pixel coordinates (`scale = 1.0`, offset `(0, 0)`),
+    /// without clearing or drawing the brand background (used by Agent Pages).
+    pub fn begin_raw<'a>(&'a mut self, target: &'a mut Pixmap) -> Painter<'a> {
+        Painter {
+            pixmap: target,
+            look: self,
+            scale: 1.0,
+            ox: 0.0,
+            oy: 0.0,
             hits: Vec::new(),
         }
     }
@@ -268,6 +282,61 @@ impl Painter<'_> {
 
     pub fn into_hits(self) -> Vec<(Area, Target)> {
         self.hits
+    }
+
+    /// Access the underlying `Pixmap` mutably (used by the Agent Page renderer).
+    pub fn pixmap_mut(&mut self) -> &mut Pixmap {
+        self.pixmap
+    }
+
+    /// Access the underlying `Look` (fonts, brand, caches) mutably.
+    pub fn look_mut(&mut self) -> &mut Look {
+        self.look
+    }
+
+    /// The uniform scale (device pixels per design unit).
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// The horizontal offset of design coordinate 0 in device pixels.
+    pub fn offset(&self) -> (f32, f32) {
+        (self.ox, self.oy)
+    }
+
+    /// Transform a design-unit rectangle to device pixels.
+    pub fn to_device_rect(&self, x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
+        (self.dx(x), self.dy(y), w * self.scale, h * self.scale)
+    }
+
+    /// Push a hit area already in device pixel coordinates.
+    pub fn hit_raw(&mut self, x: f32, y: f32, w: f32, h: f32, target: Target) {
+        self.hits.push((
+            Area {
+                x0: x,
+                y0: y,
+                x1: x + w,
+                y1: y + h,
+            },
+            target,
+        ));
+    }
+
+    /// Draw a solid filled rectangle with RGBA alpha (0..=255) in design units.
+    pub fn fill_rect_rgba(&mut self, x: f32, y: f32, w: f32, h: f32, color: Rgb, alpha: u8) {
+        let (x0, y0) = (self.dx(x).round(), self.dy(y).round());
+        let (x1, y1) = (self.dx(x + w).round(), self.dy(y + h).round());
+        if let Some(rect) = Rect::from_ltrb(x0, y0, x1.max(x0 + 1.0), y1.max(y0 + 1.0)) {
+            let mut p = Paint::default();
+            p.set_color_rgba8(color.0, color.1, color.2, alpha);
+            p.anti_alias = true;
+            self.pixmap.fill_rect(rect, &p, Transform::identity(), None);
+        }
+    }
+
+    /// Access `art` background pixmap if loaded.
+    pub fn background_art(&self) -> Option<&Pixmap> {
+        self.look.art.as_ref()
     }
 
     pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Rgb) {

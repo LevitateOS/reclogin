@@ -1,5 +1,5 @@
 //! The on-screen keyboard: what its keys give and what pressing them does.
-//! No drawing ([`crate::screens::keyboard`]) and no devices here.
+//! No drawing ([`super::screens::keyboard`]) and no devices here.
 //!
 //! The letters come from the current keyboard layout. The layout's keymap
 //! (the one the greeter already compiled for physical keys) is asked which
@@ -17,17 +17,16 @@
 //! symbols instead ([`FIXED`], with a second page on Shift). The digit row
 //! never changes with the symbols key.
 
-use reclogin::protocol::State;
-use xkbcommon::xkb;
+use crate::protocol::State;
 
-use crate::form::{Focus, Form, Key};
+use super::form::{Focus, Form, Key};
 
 /// Keys in each of the four rows: digits, `Q` row, `A` row, `Z` row.
 pub const ROW_LEN: [usize; 4] = [10, 10, 9, 9];
 
 /// The evdev code of the first key of each row (the keys follow in order,
 /// except that the `A` row's follow `A`..`L` and the `Z` row's `Z`..`.`).
-const ROW_START: [u32; 4] = [2, 16, 30, 44];
+pub const ROW_START: [u32; 4] = [2, 16, 30, 44];
 
 /// One key of the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,8 +46,8 @@ pub enum KeyId {
 /// The characters one key gives: plain, Shift, third level, third level
 /// with Shift.
 #[derive(Debug, Clone, Copy, Default)]
-struct Cell {
-    levels: [Option<char>; 4],
+pub struct Cell {
+    pub levels: [Option<char>; 4],
 }
 
 /// What the keys of a layout give.
@@ -92,59 +91,10 @@ impl Table {
         }
     }
 
-    /// Ask `keymap` (layout group 0) what each key position gives.
-    pub fn from_keymap(keymap: &xkb::Keymap) -> Table {
-        let level = |code: u32, level: u32| -> Option<char> {
-            let key = xkb::Keycode::new(code + 8);
-            if level >= keymap.num_levels_for_key(key, 0) {
-                return None;
-            }
-            let sym = *keymap.key_get_syms_by_level(key, 0, level).first()?;
-            let text = xkb::keysym_to_utf8(sym);
-            let mut chars = text.chars();
-            let c = chars.next()?;
-            (chars.next().is_none() && !c.is_control() && c != '\0').then_some(c)
-        };
-        let (mut third, mut symbols) = (0, 0);
-        let rows: [Vec<Cell>; 4] = std::array::from_fn(|r| {
-            (0..ROW_LEN[r])
-                .map(|i| {
-                    let code = ROW_START[r] + i as u32;
-                    let mut cell = Cell {
-                        levels: [
-                            level(code, 0),
-                            level(code, 1),
-                            level(code, 2),
-                            level(code, 3),
-                        ],
-                    };
-                    if r == 0 {
-                        // The digit row types digits: on a layout that has
-                        // them under Shift (French), they still show plain.
-                        let digit = char::from_digit((i as u32 + 1) % 10, 10);
-                        let is_digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
-                        if !is_digit(cell.levels[0]) && is_digit(cell.levels[1]) {
-                            cell.levels = [
-                                cell.levels[1],
-                                cell.levels[0],
-                                cell.levels[2],
-                                cell.levels[3],
-                            ];
-                        } else if cell.levels[0].is_none() {
-                            cell.levels[0] = digit;
-                        }
-                    } else if let Some(c) = cell.levels[2] {
-                        third += 1;
-                        symbols += usize::from(!c.is_alphabetic());
-                    }
-                    cell
-                })
-                .collect()
-        });
-        Table {
-            rows,
-            third_level: symbols >= 14 && symbols * 4 >= third * 3,
-        }
+    /// Construct a keyboard table from pre-extracted key cells (used by
+    /// `reclogin-greeter` after querying `xkbcommon`).
+    pub fn from_cells(rows: [Vec<Cell>; 4], third_level: bool) -> Table {
+        Table { rows, third_level }
     }
 
     /// What a character key shows and types now.

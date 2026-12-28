@@ -1,5 +1,5 @@
 //! The screens. Each one is a function from (brand, state, form, clock,
-//! size) to pixels: it draws through a [`Painter`](crate::paint::Painter)
+//! size) to pixels: it draws through a [`Painter`](crate::ui::paint::Painter)
 //! that already holds the brand and the frame's size, and returns nothing
 //! but the areas a pointer may hit. No screen touches a device.
 //!
@@ -22,8 +22,8 @@ pub mod prompt;
 pub mod second;
 pub mod shutdown;
 
-use crate::form::Screen;
-use crate::paint::Painter;
+use crate::ui::form::Screen;
+use crate::ui::paint::Painter;
 
 /// Draw the screen the form is on.
 pub fn draw(p: &mut Painter, v: &login::View) {
@@ -31,7 +31,7 @@ pub fn draw(p: &mut Painter, v: &login::View) {
         shutdown::draw(p, v, action);
         return;
     }
-    if crate::osk::visible(v.form, v.state) {
+    if crate::ui::osk::visible(v.form, v.state) {
         keyboard::draw(p, v);
         return;
     }
@@ -47,7 +47,7 @@ pub fn draw(p: &mut Painter, v: &login::View) {
 }
 
 use chrono::{DateTime, Datelike, Local, Timelike};
-use reclogin::protocol::PowerAction;
+use crate::protocol::PowerAction;
 
 /// What a pointer at a spot of the screen hits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +71,7 @@ pub enum Target {
     Layout,
     OnScreenKeyboard,
     /// A key of the on-screen keyboard.
-    Key(crate::osk::KeyId),
+    Key(crate::ui::osk::KeyId),
     Power(PowerAction),
     /// "End the guest session" on the screen of a running guest session.
     EndGuest,

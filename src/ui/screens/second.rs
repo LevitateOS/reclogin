@@ -5,8 +5,8 @@
 //! changes; it has no controls and is never hit.
 
 use super::login::{HEIGHT, LEFT, TOP, WIDTH};
-use crate::paint::text::{Face, Style};
-use crate::paint::Painter;
+use crate::ui::paint::text::{Face, Style};
+use crate::ui::paint::Painter;
 
 pub fn draw(p: &mut Painter) {
     let pal = p.palette();

@@ -16,11 +16,11 @@ use reclogin::log;
 use reclogin::protocol::MessageKind;
 use tiny_skia::Pixmap;
 
-use crate::form::{Action, Focus, Key};
+use reclogin::ui::form::{Action, Focus, Key};
 use crate::input::{Happening, TouchPhase};
 use crate::kms::NoScreen;
-use crate::osk::{self, Effect, KeyId};
-use crate::screens::{self, Target};
+use reclogin::ui::osk::{self, Effect, KeyId};
+use reclogin::ui::screens::{self, Target};
 use crate::{Greeter, NoMode, WHO};
 
 /// A typed password or user name is cleared after this long without input.
@@ -173,7 +173,7 @@ impl Greeter {
     /// The keys' letters follow the layout: read the keymap again when the
     /// layout changed (only when the on-screen keyboard is visible).
     pub(crate) fn sync_keyboard(&mut self) {
-        if !crate::osk::visible(&self.form, &self.state) {
+        if !reclogin::ui::osk::visible(&self.form, &self.state) {
             return;
         }
         let serial = self.input.layout_serial();

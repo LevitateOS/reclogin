@@ -1,6 +1,6 @@
 [package]
 name = "reclogin"
-version = "0.3.5"
+version = "0.4.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -19,15 +19,23 @@ path = "src/bin/reclogind/main.rs"
 name = "reclogin-greeter"
 path = "src/bin/reclogin-greeter/main.rs"
 
+[[bin]]
+name = "reclogin-page"
+path = "src/bin/reclogin-page/main.rs"
+
 # Every dependency must pass `cargo check` on a machine without the C
 # libraries' development files (the superproject's CI): no build script may
 # need pkg-config, bindgen or a system header. Linking against libinput,
 # libxkbcommon and libdrm happens only in the per-OS build.
 [dependencies]
 anyhow = { workspace = true }
+base64 = "0.22"
 libc = { workspace = true }
+resvg = { version = "0.51", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "calc", "content_size"] }
 zeroize = "1"
 # The login service (logind or elogind) over the system bus. Pure Rust; it starts
 # threads, so only the helper process `reclogind --login-service` uses it.

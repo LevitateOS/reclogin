@@ -166,6 +166,8 @@ impl Supervisor {
                 &ToGreeter::Hello {
                     version: VERSION,
                     brand_dir: self.brand_dir.clone(),
+                    page_dir: Some(PathBuf::from(reclogin::page::SYSTEM_PAGE_DIR)),
+                    user_pages_dir: Some(PathBuf::from(reclogin::page::USER_PAGES_DIR)),
                 },
                 &[],
             )

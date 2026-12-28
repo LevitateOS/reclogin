@@ -21,11 +21,11 @@ use reclogin::protocol::{Layout, MessageKind, Power, PowerAction, PromptKind, St
 use serde::Deserialize;
 use tiny_skia::Pixmap;
 
-use crate::form::{Answered, Field, Focus, Form, Row};
+use reclogin::ui::form::{Answered, Field, Focus, Form, Row};
 use crate::input;
-use crate::osk::{self, Shift};
-use crate::paint::Look;
-use crate::screens::{self, login, Clock};
+use reclogin::ui::osk::Shift;
+use reclogin::ui::paint::Look;
+use reclogin::ui::screens::{login, Clock};
 
 /// The optional `"sample"` object of a `--state` file.
 #[derive(Deserialize, Default)]
@@ -87,6 +87,8 @@ pub struct Options {
     /// The background to show, by its name in `brand.json`'s `backgrounds`;
     /// the first one when not given (a render must be reproducible).
     pub background: Option<String>,
+    /// Optional Agent Page directory (`page.html` + `page.css`).
+    pub page_dir: Option<PathBuf>,
 }
 
 /// A state with no OS in it, for when no `--state` file is given.
@@ -205,7 +207,7 @@ pub fn render(options: &Options) -> Result<()> {
     if options.second {
         let mut pixmap = Pixmap::new(options.size.0, options.size.1).context("frame size")?;
         let mut painter = look.begin(&mut pixmap);
-        screens::second::draw(&mut painter);
+        reclogin::ui::screens::second::draw(&mut painter);
         drop(painter);
         return pixmap
             .save_png(&options.png)
@@ -286,7 +288,7 @@ pub fn render(options: &Options) -> Result<()> {
         }
         form.talk.asked = !form.talk.fields.is_empty();
         if sample.keyboard {
-            osk::open(&mut form, &state);
+            reclogin::ui::osk::open(&mut form, &state);
             form.keyboard.shift = match sample.shift.as_deref() {
                 Some("once") => Shift::Once,
                 Some("lock") => Shift::Lock,
@@ -302,16 +304,20 @@ pub fn render(options: &Options) -> Result<()> {
     let clock = Clock::at(now, state.clock_24h);
     let (w, h) = options.size;
     let mut pixmap = Pixmap::new(w, h).context("frame size")?;
-    let mut painter = look.begin(&mut pixmap);
-    screens::draw(
-        &mut painter,
-        &login::View {
-            state: &state,
-            form: &form,
-            clock: &clock,
-        },
-    );
-    drop(painter);
+    let view = login::View {
+        state: &state,
+        form: &form,
+        clock: &clock,
+    };
+    if let Some(page_dir) = &options.page_dir {
+        let page = reclogin::page::load_and_validate_dir(page_dir, &options.brand_dir)?
+            .with_context(|| format!("no Agent Page found in {}", page_dir.display()))?;
+        page.draw(&mut look, &mut pixmap, &view)?;
+    } else {
+        let mut painter = look.begin(&mut pixmap);
+        reclogin::ui::screens::draw(&mut painter, &view);
+        drop(painter);
+    }
     pixmap
         .save_png(&options.png)
         .with_context(|| format!("writing {}", options.png.display()))?;

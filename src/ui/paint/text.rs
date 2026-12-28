@@ -6,7 +6,7 @@ use cosmic_text::{
     Attrs, Buffer, Color, Ellipsize, EllipsizeHeightLimit, Family, FeatureTag, FontFeatures,
     FontSystem, Metrics, Shaping, Style as FontStyle, SwashCache, SwashContent, Weight, Wrap,
 };
-use reclogin::brand::{Brand, Rgb};
+use crate::brand::{Brand, Rgb};
 use tiny_skia::Pixmap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

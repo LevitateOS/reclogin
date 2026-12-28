@@ -14,11 +14,11 @@ use super::login::{
 };
 use super::{Screen, Target};
 use chrono::{DateTime, Datelike, Local, TimeZone};
-use reclogin::protocol::RunningSession;
+use crate::protocol::RunningSession;
 
-use crate::form::{guest_running, Focus};
-use crate::paint::text::{Face, Style};
-use crate::paint::Painter;
+use crate::ui::form::{guest_running, Focus};
+use crate::ui::paint::text::{Face, Style};
+use crate::ui::paint::Painter;
 
 pub fn draw(p: &mut Painter, v: &View) {
     let pal = p.palette();

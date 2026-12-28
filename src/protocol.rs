@@ -57,8 +57,16 @@ pub trait Framed {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToGreeter {
     /// First message. The greeter checks the version and reads its brand
-    /// data from `brand_dir`.
-    Hello { version: u32, brand_dir: PathBuf },
+    /// data from `brand_dir`, and optional Agent Pages from `page_dir` /
+    /// `user_pages_dir`.
+    Hello {
+        version: u32,
+        brand_dir: PathBuf,
+        #[serde(default)]
+        page_dir: Option<PathBuf>,
+        #[serde(default)]
+        user_pages_dir: Option<PathBuf>,
+    },
     /// The display device, already opened by reclogind, which is its master
     /// while the login console is shown. Carries one handle. `path` is for
     /// logs only.

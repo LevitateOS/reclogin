@@ -13,15 +13,11 @@
 //! `--render-png` draws one frame to a file for development, with no device
 //! and no socket.
 
-mod form;
 mod input;
 mod kms;
 mod link;
-mod osk;
-mod paint;
 mod sample;
 mod sandbox;
-mod screens;
 mod watch;
 
 use std::cell::RefCell;
@@ -35,25 +31,26 @@ use anyhow::{bail, Context, Result};
 use chrono::{Local, Timelike};
 use reclogin::brand::Brand;
 use reclogin::log;
+use reclogin::page::{self, LoadedPage};
 use reclogin::protocol::{
     MessageKind, PromptKind, Secret, State, ToDaemon, ToGreeter, Who, GREETER_EXIT_NO_MODE,
     GREETER_EXIT_NO_SCREEN, VERSION,
 };
 use tiny_skia::Pixmap;
 
-use form::{Action, Focus, Form, Goal, Row};
+use reclogin::ui::form::{Action, Focus, Form, Goal, Row};
 use input::{Happening, Input};
 use kms::{NoScreen, Screen};
 use link::Link;
-use paint::{Area, Look};
-use screens::{login, Clock, Target};
+use reclogin::ui::paint::{Area, Look};
+use reclogin::ui::screens::{login, Clock, Target};
 
 const WHO: &str = "reclogin-greeter";
 
 const USAGE: &str = "usage: reclogin-greeter [--no-sandbox]
        reclogin-greeter --render-png FILE --brand-dir DIR [--size WxH] [--state FILE.json]
                         [--at 'YYYY-MM-DD HH:MM'] [--typed N] [--second-screen]
-                        [--background NAME]
+                        [--background NAME] [--page-dir DIR]
 
 Without arguments it is started by reclogind, which passes its socket and
 has locked it down; --no-sandbox (passed by `reclogind --no-sandbox`) lets it
@@ -110,6 +107,7 @@ fn render_options(args: &[String]) -> Result<Option<sample::Options>> {
         (None, None, (1920, 1080), None, None, 12);
     let mut second = false;
     let mut background = None;
+    let mut page_dir = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = || {
@@ -125,6 +123,7 @@ fn render_options(args: &[String]) -> Result<Option<sample::Options>> {
             "--at" => at = Some(value()?),
             "--second-screen" => second = true,
             "--background" => background = Some(value()?),
+            "--page-dir" => page_dir = Some(PathBuf::from(value()?)),
             "--typed" => {
                 typed = value()?
                     .parse::<usize>()
@@ -153,15 +152,91 @@ fn render_options(args: &[String]) -> Result<Option<sample::Options>> {
         typed,
         second,
         background,
+        page_dir,
     }))
 }
 
 /// The first three messages: who we talk to, the display, the state.
 /// Load Brand + Look as soon as Hello arrives so font/PNG decoding overlaps
 /// with reclogind's logind handshake and taking the console.
-fn start(link: &mut Link) -> Result<Option<(Look, OwnedFd, State)>> {
-    let brand_dir = match link.next()? {
-        (ToGreeter::Hello { version, brand_dir }, _) if version == VERSION => brand_dir,
+struct PageStore {
+    brand_dir: PathBuf,
+    user_pages_dir: Option<PathBuf>,
+    system_page: Option<LoadedPage>,
+    /// Cached per-user Agent Pages (None means checked and missing/invalid).
+    user_cache: std::collections::BTreeMap<String, Option<LoadedPage>>,
+    /// Toggled via F1 rescue hotkey.
+    fallback_only: bool,
+}
+
+impl PageStore {
+    fn load(
+        brand_dir: PathBuf,
+        page_dir: Option<PathBuf>,
+        user_pages_dir: Option<PathBuf>,
+    ) -> Self {
+        let system_page = page_dir.as_deref().and_then(|dir| {
+            match page::load_and_validate_dir(dir, &brand_dir) {
+                Ok(Some(p)) => {
+                    log(WHO, format_args!("loaded Agent Page from {}", dir.display()));
+                    Some(p)
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    log(WHO, format_args!("{e:#}; using built-in login screen"));
+                    None
+                }
+            }
+        });
+        Self {
+            brand_dir,
+            user_pages_dir,
+            system_page,
+            user_cache: std::collections::BTreeMap::new(),
+            fallback_only: false,
+        }
+    }
+
+    fn active_for(&mut self, row: &Row) -> Option<&LoadedPage> {
+        if self.fallback_only {
+            return None;
+        }
+        if let (Row::User(name), Some(users_dir)) = (row, &self.user_pages_dir) {
+            if !self.user_cache.contains_key(name) {
+                if self.user_cache.len() >= 8 {
+                    if let Some(first) = self.user_cache.keys().next().cloned() {
+                        self.user_cache.remove(&first);
+                    }
+                }
+                let dir = users_dir.join(name);
+                let loaded = match page::load_and_validate_dir(&dir, &self.brand_dir) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        log(WHO, format_args!("user page for {name}: {e:#}; falling back"));
+                        None
+                    }
+                };
+                self.user_cache.insert(name.clone(), loaded);
+            }
+            if let Some(Some(p)) = self.user_cache.get(name) {
+                return Some(p);
+            }
+        }
+        self.system_page.as_ref()
+    }
+}
+
+fn start(link: &mut Link) -> Result<Option<(Look, PageStore, OwnedFd, State)>> {
+    let (brand_dir, page_dir, user_pages_dir) = match link.next()? {
+        (
+            ToGreeter::Hello {
+                version,
+                brand_dir,
+                page_dir,
+                user_pages_dir,
+            },
+            _,
+        ) if version == VERSION => (brand_dir, page_dir, user_pages_dir),
         (ToGreeter::Hello { version, .. }, _) => {
             bail!("reclogind speaks version {version}, the greeter {VERSION}")
         }
@@ -170,8 +245,9 @@ fn start(link: &mut Link) -> Result<Option<(Look, OwnedFd, State)>> {
             reclogin::protocol::Framed::kind(&other)
         ),
     };
+    let pages = PageStore::load(brand_dir.clone(), page_dir, user_pages_dir);
     let brand = Brand::load(&brand_dir)?;
-    let first = paint::random_index(brand.backgrounds.len());
+    let first = reclogin::ui::paint::random_index(brand.backgrounds.len());
     let look = Look::load(brand, first)?;
     let passed_over = |other: &ToGreeter, waiting: &str| {
         log(
@@ -201,12 +277,13 @@ fn start(link: &mut Link) -> Result<Option<(Look, OwnedFd, State)>> {
             (other, _) => passed_over(&other, "state"),
         }
     };
-    Ok(Some((look, display, state)))
+    Ok(Some((look, pages, display, state)))
 }
 
 struct Greeter {
     link: Rc<RefCell<Link>>,
     look: Look,
+    pages: PageStore,
     screen: Screen,
     input: Input,
     state: State,
@@ -238,7 +315,7 @@ fn run(locked: bool) -> Result<()> {
     if locked {
         sandbox::no_new_sockets()?;
     }
-    let Some((mut look, display, state)) = start(&mut link.borrow_mut())? else {
+    let Some((mut look, mut pages, display, state)) = start(&mut link.borrow_mut())? else {
         return Ok(());
     };
     // `NoScreen` passes through: `main` looks for it first.
@@ -250,16 +327,12 @@ fn run(locked: bool) -> Result<()> {
     // Put the first frame on screen BEFORE XKB compile + libinput device probing.
     let hits = {
         let clock = Clock::at(Local::now(), state.clock_24h);
-        let mut painter = look.begin(&mut frame);
-        screens::draw(
-            &mut painter,
-            &login::View {
-                state: &state,
-                form: &form,
-                clock: &clock,
-            },
-        );
-        let hits = painter.into_hits();
+        let view = login::View {
+            state: &state,
+            form: &form,
+            clock: &clock,
+        };
+        let hits = render_frame(&mut look, &mut pages, &mut frame, &view);
         screen.present(&frame).map_err(|e| e.context(NoMode))?;
         hits
     };
@@ -272,6 +345,7 @@ fn run(locked: bool) -> Result<()> {
     let mut greeter = Greeter {
         link,
         look,
+        pages,
         screen,
         input,
         state,
@@ -388,16 +462,12 @@ impl Greeter {
     fn draw(&mut self) -> Result<()> {
         self.sync_keyboard();
         let clock = Clock::at(Local::now(), self.state.clock_24h);
-        let mut painter = self.look.begin(&mut self.frame);
-        screens::draw(
-            &mut painter,
-            &login::View {
-                state: &self.state,
-                form: &self.form,
-                clock: &clock,
-            },
-        );
-        self.hits = painter.into_hits();
+        let view = login::View {
+            state: &self.state,
+            form: &self.form,
+            clock: &clock,
+        };
+        self.hits = render_frame(&mut self.look, &mut self.pages, &mut self.frame, &view);
         if let Some((x, y)) = self.soft_pointer {
             kms::draw_arrow(&mut self.frame, x, y);
         }
@@ -568,6 +638,20 @@ impl Greeter {
             return;
         };
         match happening {
+            Happening::Key(reclogin::ui::form::Key::ToggleFallback) => {
+                self.pages.fallback_only = !self.pages.fallback_only;
+                log(
+                    WHO,
+                    format_args!(
+                        "F1 pressed: {}",
+                        if self.pages.fallback_only {
+                            "switched to built-in login screen"
+                        } else {
+                            "switched to Agent Page"
+                        }
+                    ),
+                );
+            }
             Happening::Key(key) => {
                 if let Some(action) = self.form.key(key, &self.state) {
                     self.act(action);
@@ -648,7 +732,7 @@ impl Greeter {
             Target::ShowPassword => self.form.show_password = !self.form.show_password,
             Target::LogIn => {
                 self.form.focus = Focus::LogIn;
-                if let Some(action) = self.form.key(form::Key::Enter, &self.state) {
+                if let Some(action) = self.form.key(reclogin::ui::form::Key::Enter, &self.state) {
                     self.act(action);
                 }
             }
@@ -671,7 +755,7 @@ impl Greeter {
                 self.end_guest();
             }
             Target::SessionOption(_) | Target::Menu | Target::Confirm => {}
-            Target::OnScreenKeyboard => osk::open(&mut self.form, &self.state),
+            Target::OnScreenKeyboard => reclogin::ui::osk::open(&mut self.form, &self.state),
             Target::Key(id) => self.press_key(id),
         }
     }
@@ -680,7 +764,7 @@ impl Greeter {
     /// when the session was asked to end (the screen then follows the next
     /// state, which no longer has the guest running), else why not.
     fn end_guest(&mut self) {
-        if self.form.busy || !form::guest_running(&self.state) {
+        if self.form.busy || !reclogin::ui::form::guest_running(&self.state) {
             return;
         }
         self.form.notice = None;
@@ -778,7 +862,7 @@ impl Greeter {
                     return;
                 };
                 self.form.notice = None;
-                self.form.talk = form::Talk::default();
+                self.form.talk = reclogin::ui::form::Talk::default();
                 if let Goal::Return(user) = goal {
                     // reclogind answers with `auth_result`: ok when the
                     // session came to the front, else why not.
@@ -802,6 +886,28 @@ impl Greeter {
             }
         }
     }
+}
+
+/// Draw via the active Agent Page (per-user if present, else system), falling
+/// back immediately to the built-in login screen on any error or when F1 toggled it.
+fn render_frame(
+    look: &mut Look,
+    pages: &mut PageStore,
+    frame: &mut Pixmap,
+    view: &login::View,
+) -> Vec<(Area, Target)> {
+    if let Some(page) = pages.active_for(&view.form.row) {
+        match page.draw(look, frame, view) {
+            Ok(hits) => return hits,
+            Err(e) => {
+                log(WHO, format_args!("Agent Page draw failed: {e:#}; falling back"));
+                pages.fallback_only = true;
+            }
+        }
+    }
+    let mut painter = look.begin(frame);
+    reclogin::ui::screens::draw(&mut painter, view);
+    painter.into_hits()
 }
 
 /// A little after the clock's next minute.

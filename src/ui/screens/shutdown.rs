@@ -6,16 +6,16 @@
 //! logged-in ones lit. Positions and sizes are the design's, in 1920×1080
 //! units.
 
-use reclogin::protocol::{MessageKind, PowerAction};
+use crate::protocol::{MessageKind, PowerAction};
 
 use super::login::{
     footer, header, header_height, message_look, notice_line, rows_that_fit, window, View,
     FOOTER_H, FORM_W, FORM_X, HEIGHT, LEFT, LIST_W, ROW_H, TOP,
 };
 use super::Target;
-use crate::form::Focus;
-use crate::paint::text::{Face, Style};
-use crate::paint::Painter;
+use crate::ui::form::Focus;
+use crate::ui::paint::text::{Face, Style};
+use crate::ui::paint::Painter;
 
 pub fn draw(p: &mut Painter, v: &View, action: PowerAction) {
     let pal = p.palette();

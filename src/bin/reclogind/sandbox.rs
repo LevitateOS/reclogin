@@ -149,6 +149,25 @@ pub fn prepare(program: &Path, brand_dir: &Path) -> Prepared {
             "the kernel has no network namespaces: the greeter runs without that limit",
         );
     }
+    // Ensure Agent Page directories exist before building Landlock rules so
+    // the greeter can read newly published system and per-user pages without
+    // restarting reclogind.
+    for dir in [
+        reclogin::page::SYSTEM_PAGE_DIR,
+        reclogin::page::USER_PAGES_DIR,
+    ] {
+        let p = Path::new(dir);
+        if !p.exists() {
+            use std::os::unix::fs::PermissionsExt;
+            match std::fs::create_dir_all(p) {
+                Ok(()) => {
+                    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755));
+                }
+                Err(e) if first => log(WHO, format_args!("could not create {dir}: {e}")),
+                Err(_) => {}
+            }
+        }
+    }
     let landlock = match landlock_ruleset(program, brand_dir, first) {
         Ok(fd) => Some(fd),
         Err(reason) => {
@@ -191,6 +210,8 @@ fn allowed(program: &Path, brand_dir: &Path) -> Vec<(PathBuf, Access)> {
     let mut paths = vec![
         (brand_dir.to_path_buf(), Access::Read),
         (brand_dir.join("..").join("fonts"), Access::Read),
+        (PathBuf::from(reclogin::page::SYSTEM_PAGE_DIR), Access::Read),
+        (PathBuf::from(reclogin::page::USER_PAGES_DIR), Access::Read),
         (PathBuf::from("/usr/share/X11/xkb"), Access::Read),
         (PathBuf::from("/usr/share/X11/locale"), Access::Read),
         (PathBuf::from("/etc/xkb"), Access::Read),
