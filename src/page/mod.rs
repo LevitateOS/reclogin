@@ -7,6 +7,7 @@ pub mod css;
 pub mod diagnostics;
 pub mod edits;
 pub mod html;
+pub mod preview;
 pub mod render;
 pub mod spec;
 pub mod storage;
@@ -20,10 +21,11 @@ pub use css::Stylesheet;
 pub use diagnostics::{CheckReport, Disclosure, Problem, ProblemBag, Status};
 pub use edits::{apply_edits, DesignEdit, EditFile};
 pub use html::HtmlDoc;
+pub use preview::{load_state_file, PreviewPreset};
 pub use render::LoadedPage;
 pub use spec::{generate_guide, ToolNames, STANDARD_VERSION};
 pub use storage::{
-    PageTarget, SYSTEM_PAGE_DIR, USER_PAGES_DIR,
+    default_page_dir, PageTarget, SYSTEM_PAGE_DIR, USER_PAGES_DIR,
 };
 
 /// Result of running the full Agent Page check pipeline (HTML + CSS + static H16/P2 + drawn-page H16).
@@ -87,10 +89,9 @@ pub fn load_and_validate_dir(dir: &Path, brand_dir: &Path) -> Result<Option<Load
     let (Some(doc), Some(sheet)) = (checked.doc, checked.sheet) else {
         anyhow::bail!("Agent Page in {} failed validation", dir.display());
     };
-    Ok(Some(LoadedPage::compile(
-        doc,
-        sheet,
-        brand_dir,
-        files.assets_dir.as_deref(),
-    )))
+    let sha = storage::content_sha256(&files.html, &files.css);
+    Ok(Some(
+        LoadedPage::compile(doc, sheet, brand_dir, files.assets_dir.as_deref())
+            .with_fingerprint(sha),
+    ))
 }

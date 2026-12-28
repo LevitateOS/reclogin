@@ -1,0 +1,128 @@
+/* Default LevitateOS login screen (Agent Page Standard 0.1).
+ * Matches docs/reclogin-design/Main.dc.html palette, typography, and layout.
+ */
+
+:root {
+  --reclogin-surface: #14221A;
+  --reclogin-surface-raised: #1D2D24;
+  --reclogin-surface-sunken: #0D1711;
+  --reclogin-text: #F2EEE4;
+  --reclogin-text-secondary: #BAC5B7;
+  --reclogin-text-muted: #9AA89D;
+  --reclogin-rule: #3A4B40;
+  --reclogin-accent: #C7D9BA;
+  --reclogin-accent-ink: #14221A;
+  --reclogin-action: #B22F27;
+  --reclogin-on-action: #F2EEE4;
+  --reclogin-bad: #F0A497;
+  --reclogin-warn: #F0B866;
+  --reclogin-ok: #A9CF9A;
+  --reclogin-radius: 0px;
+}
+
+.ap-page {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  width: 100%;
+  height: 100%;
+  padding: 140px 250px;
+  box-sizing: border-box;
+  background-color: #0D1711;
+  background-image: url("brand/tree.png");
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  color: #F2EEE4;
+  font-family: sans;
+}
+
+.ap-page[data-screen="second"] .top,
+.ap-page[data-screen="second"] .workspace,
+.ap-page[data-screen="second"] .bar {
+  display: none;
+}
+
+.top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  width: 100%;
+}
+
+.workspace {
+  display: grid;
+  grid-template-columns: 420px 1fr;
+  gap: 110px;
+  align-items: start;
+  width: 100%;
+}
+
+.users-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.auth-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.session-wrap {
+  display: flex;
+  align-items: center;
+}
+
+.bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  border-top: 1px solid #3A4B40;
+  padding-top: 22px;
+}
+
+.tools-left {
+  display: flex;
+  align-items: center;
+  gap: 34px;
+}
+
+@media (max-width: 1600px) {
+  .ap-page {
+    padding: 72px 88px;
+  }
+  .workspace {
+    grid-template-columns: 380px 1fr;
+    gap: 72px;
+  }
+}
+
+@media (max-width: 1320px) {
+  .ap-page {
+    padding: 52px 56px;
+  }
+  .workspace {
+    grid-template-columns: 340px 1fr;
+    gap: 52px;
+  }
+  .bar {
+    padding-top: 16px;
+  }
+  .tools-left {
+    gap: 24px;
+  }
+}
+
+@media (max-width: 1100px) {
+  .ap-page {
+    padding: 36px 40px;
+  }
+  .workspace {
+    grid-template-columns: 300px 1fr;
+    gap: 36px;
+  }
+}

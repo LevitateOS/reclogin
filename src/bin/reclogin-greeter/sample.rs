@@ -206,9 +206,14 @@ pub fn render(options: &Options) -> Result<()> {
     }
     if options.second {
         let mut pixmap = Pixmap::new(options.size.0, options.size.1).context("frame size")?;
-        let mut painter = look.begin(&mut pixmap);
-        reclogin::ui::screens::second::draw(&mut painter);
-        drop(painter);
+        if let Some(page_dir) = &options.page_dir {
+            let page = reclogin::page::load_and_validate_dir(page_dir, &options.brand_dir)?
+                .with_context(|| format!("no Agent Page found in {}", page_dir.display()))?;
+            page.draw_second(&mut look, &mut pixmap, &state)?;
+        } else {
+            let mut painter = look.begin(&mut pixmap);
+            reclogin::ui::screens::second::draw(&mut painter);
+        }
         return pixmap
             .save_png(&options.png)
             .with_context(|| format!("writing {}", options.png.display()));

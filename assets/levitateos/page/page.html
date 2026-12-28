@@ -1,0 +1,26 @@
+<main class="ap-page">
+  <header class="top">
+    <ap-slot name="brand"></ap-slot>
+    <ap-slot name="clock"></ap-slot>
+  </header>
+
+  <section class="workspace">
+    <div class="users-col">
+      <ap-slot name="users"></ap-slot>
+    </div>
+    <div class="auth-col">
+      <ap-slot name="auth"></ap-slot>
+      <div class="session-wrap">
+        <ap-slot name="session"></ap-slot>
+      </div>
+    </div>
+  </section>
+
+  <footer class="bar">
+    <div class="tools-left">
+      <ap-slot name="layout"></ap-slot>
+      <ap-slot name="osk"></ap-slot>
+    </div>
+    <ap-slot name="power"></ap-slot>
+  </footer>
+</main>

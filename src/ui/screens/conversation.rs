@@ -188,14 +188,14 @@ pub fn draw(p: &mut Painter, v: &View) {
         false,
     );
     let button_w = 34.0 + label.width + 34.0;
-    p.fill_rect(FORM_X, buttons_top, button_w, 52.0, pal.action);
+    p.fill_box(FORM_X, buttons_top, button_w, 52.0, pal.action);
     p.put(
         &label,
         FORM_X + 34.0,
         buttons_top + (52.0 - label.height) / 2.0,
     );
     if v.form.focus == Focus::LogIn {
-        p.border(
+        p.border_box(
             FORM_X - 4.0,
             buttons_top - 4.0,
             button_w + 8.0,
@@ -231,8 +231,8 @@ pub fn draw(p: &mut Painter, v: &View) {
 /// A question already answered: its box with what it may still show.
 fn answered_field(p: &mut Painter, answer: &Answered, top: f32) {
     let pal = p.palette();
-    p.fill_rect(FORM_X, top, FIELD_W, FIELD_H, pal.surface_sunken);
-    p.border(FORM_X, top, FIELD_W, FIELD_H, 1.0, pal.rule);
+    p.fill_box(FORM_X, top, FIELD_W, FIELD_H, pal.surface_sunken);
+    p.border_box(FORM_X, top, FIELD_W, FIELD_H, 1.0, pal.rule);
     let style = Style::new(Face::Sans, 22.0, pal.text).tracking(0.2);
     let text = match answer {
         Answered::Hidden(n) => "•".repeat(*n),

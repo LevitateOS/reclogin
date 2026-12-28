@@ -424,10 +424,12 @@ pub fn generate_guide(
         tools.guide, tools.get, tools.preview, tools.publish, tools.remove
     ));
 
-    out.push_str("## Scope\n\n");
+    out.push_str("## Scope & Shipped Default\n\n");
     out.push_str(
-        "- `system`: System-wide login page (`/var/lib/reclogin/page/`).\n\
-         - `me`: Your personal login page (`/var/lib/reclogin/pages/<user>/`), shown whenever your account is selected.\n\n",
+        "- `system`: System-wide login page override (`/var/lib/reclogin/page/`).\n\
+         - `me`: Your personal login page override (`/var/lib/reclogin/pages/<user>/`), shown whenever your account is selected.\n\
+         - Shipped default: When no custom override is published, `reclogin-greeter` loads `/usr/share/reclogin/page/`. Calling `get` returns it with `source: \"default\"` and `live: false`, and calling `preview` with `edits` applies atomic edits directly against that shipped default.\n\
+         - Recovery fallback: The compiled Rust built-in screens are strictly the `F1` / validation-error recovery fallback.\n\n",
     );
 
     out.push_str("## Limits (H3)\n\n");
@@ -474,10 +476,22 @@ pub fn generate_guide(
 
     out.push_str("\n## Dynamic State Selectors\n\n");
     out.push_str(
-        "The runtime root element receives these attributes so your CSS can react to login state:\n\
-         - `[data-screen=\"login\" | \"return\" | \"guest\" | \"other\" | \"no-users\"]`\n\
-         - `[data-user=\"<account>\"]` (when a listed user is selected)\n\
-         - `[data-error=\"true\"]` (when an authentication error is displayed)\n\n",
+        "The runtime root element receives these attributes so your CSS can react to every user-noticeable login state:\n\
+         - `data-screen`: `\"login\" | \"return\" | \"guest\" | \"other\" | \"no-users\" | \"conversation\" | \"shutdown\" | \"keyboard\" | \"second\"`\n\
+         - `data-user=\"<account>\"` (when a listed user is selected)\n\
+         - `data-error=\"true\"` (when an authentication error notice or PAM error message is displayed)\n\
+         - `data-busy=\"true\"` (while a login, return, or guest-end request is in flight)\n\
+         - `data-caps-lock=\"true\"` (when Caps Lock is active)\n\
+         - `data-menu-open=\"true\"` (when the session selector menu is open)\n\
+         - `data-guest-running=\"true\"` (when a guest session is currently running)\n\
+         - `data-power-action=\"restart\" | \"shut-down\"` (when a power confirmation prompt is open; `\"sleep\"` if ever requested)\n\n\
+         ### Host-Protected Overlays & Secondary Monitors (H16)\n\n\
+         - `conversation` (PAM further questions / expired password), `shutdown` (power confirmation), and `keyboard` (on-screen keyboard) are rendered **cohesively inside your Agent Page canvas** using a protective host scrim and your resolved `--reclogin-*` custom properties (including `--reclogin-radius`). All PAM prompts, power confirmation dialogs, and OSK keys remain 100% host-drawn and protected — they can never be hidden, replaced, or spoofed.\n\
+         - `session` menu opens anchored near `<ap-slot name=\"session\">` (or centered if omitted) using the slot's resolved `--reclogin-*` tokens, always on top.\n\
+         - `second` (secondary monitors) renders with no interactive slots or hit areas. If your CSS defines `[data-screen=\"second\"]` rules (e.g. hiding `.top`, `.workspace`, `.bar` and adjusting backgrounds or `--reclogin-*` tokens), those apply directly; otherwise a protective scrim dims the primary canvas. The host then draws the ambient brand mark, OS name, and \"Log in on the other screen.\" on top.\n\
+         - Validation (`verify_drawn`) checks declared `<ap-slot>` visibility, bounds, minimum size, opacity, and occlusion across viewports (`1920×1080`, `1280×800`, `1024×768`) and states (`login`, `other`, `wrong-password`, `expired-password`, `shutdown`).\n\n\
+         ### Preview State Presets\n\n\
+         Preview any state before publishing: `login`, `wrong-password`, `return`, `guest`, `guest-running`, `other`, `no-users`, `expired-password`, `shutdown`, `keyboard`, `session-menu`, `caps-lock`, `second-screen`.\n\n",
     );
 
     out.push_str("## Allowed HTML Elements (H9)\n\n");

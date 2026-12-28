@@ -192,17 +192,39 @@ impl Greeter {
     }
 
     /// Draw every screen but the primary one: once, and again only when the
-    /// brand or the size changed (or the screen is new).
+    /// brand, active Agent Page, or size changed (or the screen is new).
     pub(crate) fn draw_others(&mut self) {
-        for (index, (w, h)) in self.screen.secondaries() {
-            let drawn = (self.look.brand.name.clone(), w, h);
+        let secondaries = self.screen.secondaries();
+        if secondaries.is_empty() {
+            return;
+        }
+        let active_key = self
+            .pages
+            .active_for(&self.form.row)
+            .map(|p| p.fingerprint.clone())
+            .unwrap_or_default();
+        for (index, (w, h)) in secondaries {
+            let drawn = (self.look.brand.name.clone(), w, h, active_key.clone());
             if !self.screen.needs_picture(index, &drawn) {
                 continue;
             }
             let Some(mut picture) = Pixmap::new(w, h) else {
                 continue;
             };
-            {
+            let drew_page = match self.pages.active_for(&self.form.row) {
+                Some(page) => match page.draw_second(&mut self.look, &mut picture, &self.state) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        log(
+                            WHO,
+                            format_args!("Agent Page second screen failed: {e:#}; falling back"),
+                        );
+                        false
+                    }
+                },
+                None => false,
+            };
+            if !drew_page {
                 let mut painter = self.look.begin(&mut picture);
                 screens::second::draw(&mut painter);
             }

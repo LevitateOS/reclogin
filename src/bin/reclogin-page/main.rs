@@ -4,12 +4,12 @@
 //! Subcommands:
 //!   guide   [--mcp-names recmcp|standard] [--brand-dir DIR] [--target TARGET] [--json]
 //!   check   --html FILE --css FILE [--assets-dir DIR] [--brand-dir DIR] [--disclosure VALUE] [--json]
-//!   get     [--target system|me|user:NAME] [--preview ID] [--preview-dir DIR] [--version ID] [--json]
+//!   get     [--target system|me|user:NAME] [--brand-dir DIR] [--preview ID] [--preview-dir DIR] [--version ID] [--json]
 //!   list    [--json]
 //!   images  [--target system|me|user:NAME] [--brand-dir DIR] [--json]
 //!   preview [--target system|me|user:NAME] (--html FILE --css FILE | --edits FILE | --version ID)
 //!           [--disclosure VALUE] [--assets-dir DIR] [--brand-dir DIR]
-//!           [--size WxH] [--state FILE] [--preview-dir DIR] [--json]
+//!           [--size WxH] [--preset NAME | --state FILE] [--at 'YYYY-MM-DD HH:MM'] [--preview-dir DIR] [--json]
 //!   publish --preview ID [--target system|me|user:NAME] [--preview-dir DIR] [--brand-dir DIR] [--json]
 //!   remove  --confirm [--target system|me|user:NAME] [--json]
 //!   mcp     [--brand-dir DIR] [--preview-dir DIR]
@@ -25,13 +25,15 @@ use base64::Engine;
 use chrono::{Local, NaiveDateTime, TimeZone};
 use reclogin::brand::{self, Brand};
 use reclogin::page::storage::{
-    default_preview_dir, list_assets, list_versions, load_live, load_preview, load_version,
-    publish_to_live, remove_live, save_preview, PageTarget, SYSTEM_PAGE_DIR, USER_PAGES_DIR,
+    default_page_dir, default_preview_dir, list_assets, list_versions, load_live, load_preview,
+    load_version, publish_to_live, remove_live, save_preview, PageTarget, SYSTEM_PAGE_DIR,
+    USER_PAGES_DIR,
 };
 use reclogin::page::{
-    self, apply_edits, generate_guide, DesignEdit, Disclosure, Status, ToolNames, STANDARD_VERSION,
+    self, apply_edits, generate_guide, load_state_file, DesignEdit, Disclosure, PreviewPreset,
+    Status, ToolNames, STANDARD_VERSION,
 };
-use reclogin::protocol::{Layout, Power, State, User};
+use reclogin::protocol::State;
 use reclogin::ui::form::Form;
 use reclogin::ui::paint::Look;
 use reclogin::ui::screens::login;
@@ -269,6 +271,7 @@ fn cmd_get(args: &[String]) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let target = f.target()?;
+    let brand_dir = f.brand_dir();
     let live_dir = target.live_dir();
     if let Some(ver_id) = f.get("--version") {
         let files = load_version(&live_dir, ver_id)?;
@@ -289,18 +292,30 @@ fn cmd_get(args: &[String]) -> Result<ExitCode> {
         Some(files) => json!({
             "status": "ok",
             "target": target.label(),
+            "source": "live",
             "live": true,
             "meta": files.meta,
             "html": files.html,
             "css": files.css,
             "versions": versions,
         }),
-        None => json!({
-            "status": "ok",
-            "target": target.label(),
-            "live": false,
-            "versions": versions,
-        }),
+        None => match load_live(&default_page_dir(&brand_dir))? {
+            Some(files) => json!({
+                "status": "ok",
+                "target": target.label(),
+                "source": "default",
+                "live": false,
+                "html": files.html,
+                "css": files.css,
+                "versions": versions,
+            }),
+            None => json!({
+                "status": "ok",
+                "target": target.label(),
+                "live": false,
+                "versions": versions,
+            }),
+        },
     };
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(ExitCode::SUCCESS)
@@ -370,54 +385,87 @@ fn cmd_preview(args: &[String]) -> Result<ExitCode> {
         None => None,
     };
 
-    let (html, css, based_on, resolved_disclosure) = if let Some(edits_path) = f.get("--edits") {
-        let live = load_live(&live_dir)?.context("cannot apply edits: no live page exists yet")?;
-        let raw_edits = fs::read_to_string(edits_path)?;
-        let edits: Vec<DesignEdit> = serde_json::from_str(&raw_edits)?;
-        match apply_edits(&live.html, &live.css, &edits) {
-            Ok((h, c)) => (
-                h,
-                c,
-                live.meta.as_ref().map(|m| m.version_id.clone()),
-                disclosure.or_else(|| live.meta.as_ref().and_then(|m| m.disclosure)),
-            ),
-            Err(errs) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "status": "invalid",
-                        "errors": errs,
-                    }))?
-                );
-                return Ok(ExitCode::from(1));
+    let (html, css, based_on, resolved_disclosure, base_assets_dir) =
+        if let Some(edits_path) = f.get("--edits") {
+            let (base, base_label) = match load_live(&live_dir)? {
+                Some(live) => {
+                    let lbl = live.meta.as_ref().map(|m| m.version_id.clone());
+                    (live, lbl)
+                }
+                None => {
+                    let default = load_live(&default_page_dir(&brand_dir))?.context(
+                        "cannot apply edits: no live or shipped default Agent Page exists",
+                    )?;
+                    (default, Some("default".to_string()))
+                }
+            };
+            let raw_edits = fs::read_to_string(edits_path)?;
+            let edits: Vec<DesignEdit> = serde_json::from_str(&raw_edits)?;
+            match apply_edits(&base.html, &base.css, &edits) {
+                Ok((h, c)) => (
+                    h,
+                    c,
+                    base_label,
+                    disclosure.or_else(|| base.meta.as_ref().and_then(|m| m.disclosure)),
+                    base.assets_dir,
+                ),
+                Err(errs) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "status": "invalid",
+                            "errors": errs,
+                        }))?
+                    );
+                    return Ok(ExitCode::from(1));
+                }
             }
-        }
-    } else if let Some(ver_id) = f.get("--version") {
-        let files = load_version(&live_dir, ver_id)?;
-        (
-            files.html,
-            files.css,
-            Some(ver_id.to_string()),
-            disclosure.or_else(|| files.meta.as_ref().and_then(|m| m.disclosure)),
-        )
-    } else {
-        let html_path = f.get("--html").context("--html is required (or use --edits / --version)")?;
-        let css_path = f.get("--css").context("--css is required (or use --edits / --version)")?;
-        (
-            fs::read_to_string(html_path)?,
-            fs::read_to_string(css_path)?,
-            None,
-            disclosure,
-        )
-    };
+        } else if let Some(ver_id) = f.get("--version") {
+            let files = load_version(&live_dir, ver_id)?;
+            (
+                files.html,
+                files.css,
+                Some(ver_id.to_string()),
+                disclosure.or_else(|| files.meta.as_ref().and_then(|m| m.disclosure)),
+                files.assets_dir,
+            )
+        } else {
+            let html_path = f
+                .get("--html")
+                .context("--html is required (or use --edits / --version)")?;
+            let css_path = f
+                .get("--css")
+                .context("--css is required (or use --edits / --version)")?;
+            (
+                fs::read_to_string(html_path)?,
+                fs::read_to_string(css_path)?,
+                None,
+                disclosure,
+                None,
+            )
+        };
 
     let assets_dir = f
         .get("--assets-dir")
         .map(PathBuf::from)
+        .or(base_assets_dir)
         .or_else(|| {
             let p = live_dir.join("assets");
             p.is_dir().then_some(p)
         });
+
+    if f.get("--preset").is_some() && f.get("--state").is_some() {
+        bail!("pass either --preset or --state, not both");
+    }
+    let preset = match f.get("--preset") {
+        Some(raw) => Some(PreviewPreset::parse(raw).with_context(|| {
+            format!(
+                "unknown --preset {raw:?}; expected one of: {}",
+                PreviewPreset::names_csv()
+            )
+        })?),
+        None => None,
+    };
 
     let checked = page::check(&html, &css, resolved_disclosure);
     if !checked.report.is_ok() {
@@ -431,13 +479,6 @@ fn cmd_preview(args: &[String]) -> Result<ExitCode> {
         bail!("internal validation failure");
     };
 
-    let state = match f.get("--state") {
-        Some(path) => {
-            let raw = fs::read_to_string(path)?;
-            serde_json::from_str::<State>(&raw)?
-        }
-        None => sample_state(),
-    };
     let now = match f.get("--at") {
         Some(s) => {
             let naive = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M")?;
@@ -449,12 +490,26 @@ fn cmd_preview(args: &[String]) -> Result<ExitCode> {
         None => Local::now(),
     };
 
+    let brand = Brand::load(&brand_dir)?;
+    let (state, form, second_screen) = match f.get("--state") {
+        Some(path) => {
+            let (st, fm) = load_state_file(Path::new(path))?;
+            (st, fm, false)
+        }
+        None => preset
+            .unwrap_or(PreviewPreset::Login)
+            .build(Some(&brand.name), now),
+    };
+
     let png_bytes = render_preview_png(
         doc,
         sheet,
+        brand,
         &brand_dir,
         assets_dir.as_deref(),
         &state,
+        &form,
+        second_screen,
         now,
         (w, h),
     )?;
@@ -476,6 +531,8 @@ fn cmd_preview(args: &[String]) -> Result<ExitCode> {
         "preview_url": format!("file://{}", png_path.display()),
         "preview_png": png_path,
         "target": meta.target,
+        "state": preset.map(PreviewPreset::as_str).unwrap_or(if f.get("--state").is_some() { "custom" } else { "login" }),
+        "based_on": meta.based_on,
         "sha256": meta.sha256,
         "expires_at": meta.expires_at,
         "disclosure": meta.disclosure,
@@ -560,68 +617,33 @@ fn parse_size(s: &str) -> Result<(u32, u32)> {
     Ok((w, h))
 }
 
-fn sample_state() -> State {
-    State {
-        hostname: "workstation".into(),
-        root: Some("A".into()),
-        users: vec![
-            User {
-                name: "ada".into(),
-                real_name: "Ada Lindqvist".into(),
-                logged_in: false,
-            },
-            User {
-                name: "kai".into(),
-                real_name: "Kai Moreno".into(),
-                logged_in: true,
-            },
-        ],
-        sessions: Vec::new(),
-        last_session_for: BTreeMap::new(),
-        last_user: None,
-        layouts: vec![Layout {
-            name: "us".into(),
-            label: "English (US)".into(),
-            xkb_layout: "us".into(),
-            xkb_variant: String::new(),
-            xkb_model: String::new(),
-            xkb_options: String::new(),
-        }],
-        current_layout: "us".into(),
-        power: Power {
-            sleep: true,
-            restart: true,
-            shut_down: true,
-        },
-        guest_offered: true,
-        others_logged_in: vec!["kai".into()],
-        running: Vec::new(),
-        clock_24h: true,
-        idle_seconds: None,
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn render_preview_png(
     doc: page::HtmlDoc,
     sheet: page::Stylesheet,
+    brand: Brand,
     brand_dir: &Path,
     assets_dir: Option<&Path>,
     state: &State,
+    form: &Form,
+    second_screen: bool,
     now: chrono::DateTime<Local>,
     size: (u32, u32),
 ) -> Result<Vec<u8>> {
-    let brand = Brand::load(brand_dir)?;
     let mut look = Look::load(brand, 0)?;
     let loaded = page::LoadedPage::compile(doc, sheet, brand_dir, assets_dir);
-    let form = Form::new(state);
-    let clock = Clock::at(now, state.clock_24h);
-    let view = login::View {
-        state,
-        form: &form,
-        clock: &clock,
-    };
     let mut pixmap = Pixmap::new(size.0, size.1).context("pixmap allocation failed")?;
-    loaded.draw(&mut look, &mut pixmap, &view)?;
+    if second_screen {
+        loaded.draw_second(&mut look, &mut pixmap, state)?;
+    } else {
+        let clock = Clock::at(now, state.clock_24h);
+        let view = login::View {
+            state,
+            form,
+            clock: &clock,
+        };
+        loaded.draw(&mut look, &mut pixmap, &view)?;
+    }
     pixmap.encode_png().context("encoding preview PNG")
 }
 
@@ -720,6 +742,14 @@ fn mcp_tool_list() -> Value {
                     "css": { "type": "string" },
                     "edits": { "type": "array" },
                     "disclosure": { "type": "string", "enum": ["human-only", "ai-assisted", "ai-autonomous"] },
+                    "state": {
+                        "type": "string",
+                        "enum": [
+                            "login", "wrong-password", "return", "guest", "guest-running",
+                            "other", "no-users", "expired-password", "shutdown", "keyboard",
+                            "session-menu", "caps-lock", "second-screen"
+                        ]
+                    },
                     "size": { "type": "string" }
                 }
             },
@@ -797,21 +827,64 @@ fn mcp_call(name: &str, args: &Value, brand_dir: &Path, preview_root: &Path) -> 
             } else {
                 let versions = list_versions(&live_dir);
                 match load_live(&live_dir) {
-                    Ok(Some(f)) => json!({ "status": "ok", "live": true, "html": f.html, "css": f.css, "versions": versions }),
-                    Ok(None) => json!({ "status": "ok", "live": false, "versions": versions }),
+                    Ok(Some(f)) => json!({ "status": "ok", "source": "live", "live": true, "html": f.html, "css": f.css, "versions": versions }),
+                    Ok(None) => match load_live(&default_page_dir(brand_dir)) {
+                        Ok(Some(f)) => json!({ "status": "ok", "source": "default", "live": false, "html": f.html, "css": f.css, "versions": versions }),
+                        Ok(None) => json!({ "status": "ok", "live": false, "versions": versions }),
+                        Err(e) => json!({ "status": "try_again_later", "errors": { "page": format!("{e:#}") } }),
+                    },
                     Err(e) => json!({ "status": "try_again_later", "errors": { "page": format!("{e:#}") } }),
                 }
             };
             json!({ "isError": val["status"] != "ok", "content": [{ "type": "text", "text": val.to_string() }] })
         }
         "preview_design" => {
-            let html = args.get("html").and_then(Value::as_str).unwrap_or("");
-            let css = args.get("css").and_then(Value::as_str).unwrap_or("");
+            let live_dir = target.live_dir();
             let disclosure = args
                 .get("disclosure")
                 .and_then(Value::as_str)
                 .and_then(Disclosure::parse);
-            let checked = page::check(html, css, disclosure);
+            let (html, css, based_on, resolved_disclosure) = if let Some(edits_val) = args.get("edits") {
+                let edits: Vec<DesignEdit> = match serde_json::from_value(edits_val.clone()) {
+                    Ok(e) => e,
+                    Err(e) => return json!({ "isError": true, "content": [{ "type": "text", "text": format!("invalid edits: {e}") }] }),
+                };
+                let (base, label) = match load_live(&live_dir) {
+                    Ok(Some(f)) => {
+                        let lbl = f.meta.as_ref().map(|m| m.version_id.clone());
+                        (f, lbl)
+                    }
+                    Ok(None) => match load_live(&default_page_dir(brand_dir)) {
+                        Ok(Some(f)) => (f, Some("default".to_string())),
+                        _ => return json!({ "isError": true, "content": [{ "type": "text", "text": "no live or default page available for edits" }] }),
+                    },
+                    Err(e) => return json!({ "isError": true, "content": [{ "type": "text", "text": format!("{e:#}") }] }),
+                };
+                match apply_edits(&base.html, &base.css, &edits) {
+                    Ok((h, c)) => (
+                        h,
+                        c,
+                        label,
+                        disclosure.or_else(|| base.meta.as_ref().and_then(|m| m.disclosure)),
+                    ),
+                    Err(errs) => return json!({ "isError": true, "content": [{ "type": "text", "text": json!({ "status": "invalid", "errors": errs }).to_string() }] }),
+                }
+            } else {
+                (
+                    args.get("html").and_then(Value::as_str).unwrap_or("").to_string(),
+                    args.get("css").and_then(Value::as_str).unwrap_or("").to_string(),
+                    None,
+                    disclosure,
+                )
+            };
+            let preset = match args.get("state").and_then(Value::as_str) {
+                Some(raw) => match PreviewPreset::parse(raw) {
+                    Some(p) => p,
+                    None => return json!({ "isError": true, "content": [{ "type": "text", "text": format!("unknown state {raw:?}; expected one of: {}", PreviewPreset::names_csv()) }] }),
+                },
+                None => PreviewPreset::Login,
+            };
+            let checked = page::check(&html, &css, resolved_disclosure);
             if !checked.report.is_ok() {
                 return json!({
                     "isError": true,
@@ -826,11 +899,17 @@ fn mcp_call(name: &str, args: &Value, brand_dir: &Path, preview_root: &Path) -> 
                 .and_then(Value::as_str)
                 .and_then(|s| parse_size(s).ok())
                 .unwrap_or((1280, 800));
-            let png = match render_preview_png(doc, sheet, brand_dir, None, &sample_state(), Local::now(), size) {
+            let brand = match Brand::load(brand_dir) {
+                Ok(b) => b,
+                Err(e) => return json!({ "isError": true, "content": [{ "type": "text", "text": format!("{e:#}") }] }),
+            };
+            let now = Local::now();
+            let (state, form, second_screen) = preset.build(Some(&brand.name), now);
+            let png = match render_preview_png(doc, sheet, brand, brand_dir, None, &state, &form, second_screen, now, size) {
                 Ok(bytes) => bytes,
                 Err(e) => return json!({ "isError": true, "content": [{ "type": "text", "text": format!("{e:#}") }] }),
             };
-            let (meta, _) = match save_preview(preview_root, &target, &canonical, css, &png, disclosure, None, None) {
+            let (meta, _) = match save_preview(preview_root, &target, &canonical, &css, &png, resolved_disclosure, based_on, None) {
                 Ok(res) => res,
                 Err(e) => return json!({ "isError": true, "content": [{ "type": "text", "text": format!("{e:#}") }] }),
             };
@@ -839,6 +918,8 @@ fn mcp_call(name: &str, args: &Value, brand_dir: &Path, preview_root: &Path) -> 
                 "status": "ok",
                 "preview_id": meta.id,
                 "target": meta.target,
+                "state": preset.as_str(),
+                "based_on": meta.based_on,
                 "expires_at": meta.expires_at,
                 "warnings": checked.report.warnings,
             });

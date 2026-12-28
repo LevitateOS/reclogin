@@ -110,6 +110,33 @@ impl Look {
             ox,
             oy,
             hits: Vec::new(),
+            palette_override: None,
+            radius: 0.0,
+        }
+    }
+
+    /// Begin painting in design units on top of existing pixels (without
+    /// clearing or drawing the brand background), using an Agent Page's
+    /// resolved palette and corner radius.
+    pub fn begin_overlay<'a>(
+        &'a mut self,
+        target: &'a mut Pixmap,
+        palette: Palette,
+        radius: f32,
+    ) -> Painter<'a> {
+        let (w, h) = (target.width(), target.height());
+        let scale = (w as f32 / DESIGN_W).min(h as f32 / DESIGN_H);
+        let ox = (w as f32 - DESIGN_W * scale) / 2.0;
+        let oy = (h as f32 - DESIGN_H * scale) / 2.0;
+        Painter {
+            pixmap: target,
+            look: self,
+            scale,
+            ox,
+            oy,
+            hits: Vec::new(),
+            palette_override: Some(palette),
+            radius: radius.clamp(0.0, 24.0),
         }
     }
 
@@ -123,6 +150,8 @@ impl Look {
             ox: 0.0,
             oy: 0.0,
             hits: Vec::new(),
+            palette_override: None,
+            radius: 0.0,
         }
     }
 }
@@ -215,6 +244,29 @@ fn paint(color: Rgb) -> Paint<'static> {
     p
 }
 
+fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    if r <= 0.5 {
+        return Rect::from_xywh(x, y, w, h).map(PathBuilder::from_rect);
+    }
+    let r = r.min(w / 2.0).min(h / 2.0);
+    let k = 0.552_284_8 * r;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
 /// A rectangle in device pixels, for pointer hits.
 #[derive(Debug, Clone, Copy)]
 pub struct Area {
@@ -245,11 +297,17 @@ pub struct Painter<'a> {
     ox: f32,
     oy: f32,
     hits: Vec<(Area, Target)>,
+    palette_override: Option<Palette>,
+    radius: f32,
 }
 
 impl Painter<'_> {
     pub fn palette(&self) -> Palette {
-        self.look.brand.palette
+        self.palette_override.unwrap_or(self.look.brand.palette)
+    }
+
+    pub fn radius(&self) -> f32 {
+        self.radius
     }
 
     pub fn brand(&self) -> &Brand {
@@ -345,6 +403,47 @@ impl Painter<'_> {
         if let Some(rect) = Rect::from_ltrb(x0, y0, x1.max(x0 + 1.0), y1.max(y0 + 1.0)) {
             self.pixmap
                 .fill_rect(rect, &paint(color), Transform::identity(), None);
+        }
+    }
+
+    /// Filled box in design units honoring [`Painter::radius`] (used by fields,
+    /// buttons, and OSK key caps so `--reclogin-radius` carries across overlays).
+    pub fn fill_box(&mut self, x: f32, y: f32, w: f32, h: f32, color: Rgb) {
+        let r = self.radius * self.scale;
+        if r <= 0.5 {
+            self.fill_rect(x, y, w, h, color);
+            return;
+        }
+        let (dx, dy, dw, dh) = (self.dx(x), self.dy(y), w * self.scale, h * self.scale);
+        if let Some(path) = rounded_rect(dx, dy, dw, dh, r) {
+            self.pixmap
+                .fill_path(&path, &paint(color), FillRule::Winding, Transform::identity(), None);
+        }
+    }
+
+    /// Stroked box in design units honoring [`Painter::radius`].
+    pub fn border_box(&mut self, x: f32, y: f32, w: f32, h: f32, width: f32, color: Rgb) {
+        let r = self.radius * self.scale;
+        if r <= 0.5 {
+            self.border(x, y, w, h, width, color);
+            return;
+        }
+        let t = self.hairline(width);
+        let half = t / 2.0;
+        let (dx, dy, dw, dh) = (self.dx(x), self.dy(y), w * self.scale, h * self.scale);
+        if let Some(path) = rounded_rect(
+            dx + half,
+            dy + half,
+            (dw - t).max(0.0),
+            (dh - t).max(0.0),
+            (r - half).max(0.0),
+        ) {
+            let stroke = Stroke {
+                width: t,
+                ..Default::default()
+            };
+            self.pixmap
+                .stroke_path(&path, &paint(color), &stroke, Transform::identity(), None);
         }
     }
 

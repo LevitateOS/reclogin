@@ -282,10 +282,10 @@ fn log_in_button(p: &mut Painter, v: &View, x: f32, top: f32) {
         false,
     );
     let w = 34.0 + label.width + 34.0;
-    p.fill_rect(x, top, w, BUTTON_H, pal.action);
+    p.fill_box(x, top, w, BUTTON_H, pal.action);
     p.put(&label, x + 34.0, top + (BUTTON_H - label.height) / 2.0);
     if v.form.focus == Focus::LogIn {
-        p.border(x - 4.0, top - 4.0, w + 8.0, BUTTON_H + 8.0, 1.0, pal.text);
+        p.border_box(x - 4.0, top - 4.0, w + 8.0, BUTTON_H + 8.0, 1.0, pal.text);
     }
     p.hit(x, top, w, BUTTON_H, Target::LogIn);
 }
@@ -483,10 +483,10 @@ fn cap(p: &mut Painter, v: &View, id: KeyId, at: (f32, f32, f32), kind: Cap, lab
     } else {
         base
     };
-    p.fill_rect(x, y, w, KEY_H, ground);
+    p.fill_box(x, y, w, KEY_H, ground);
     if kind != Cap::Enter {
         let edge = if pressed || lit { pal.accent } else { pal.rule };
-        p.border(x, y, w, KEY_H, 1.0, edge);
+        p.border_box(x, y, w, KEY_H, 1.0, edge);
     }
     let center = y + KEY_H / 2.0;
     let sans = |size: f32, color| Style::new(Face::Sans, size, color);

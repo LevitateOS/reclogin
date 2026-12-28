@@ -331,7 +331,7 @@ pub(super) fn password_field(p: &mut Painter, v: &View, top: f32) {
     let focused = v.form.focus == Focus::Password;
     let failed = failed(v.form);
     let visible = matches!(v.form.talk.asking, Some((_, PromptKind::Visible)));
-    p.fill_rect(FORM_X, top, FIELD_W, FIELD_H, pal.surface_sunken);
+    p.fill_box(FORM_X, top, FIELD_W, FIELD_H, pal.surface_sunken);
     let (border_w, border_c) = if failed {
         (2.0, pal.bad)
     } else if focused {
@@ -339,7 +339,7 @@ pub(super) fn password_field(p: &mut Painter, v: &View, top: f32) {
     } else {
         (1.0, pal.rule)
     };
-    p.border(FORM_X, top, FIELD_W, FIELD_H, border_w, border_c);
+    p.border_box(FORM_X, top, FIELD_W, FIELD_H, border_w, border_c);
 
     let text_room = if visible { FIELD_W } else { FIELD_W - FIELD_H };
     let style = Style::new(Face::Sans, 22.0, pal.text).tracking(0.2);
@@ -508,7 +508,7 @@ pub(super) fn rows_that_fit(p: &Painter) -> usize {
 
 /// The rows drawn of a list of `len` with room for `room`: all of them, or
 /// those around row `at`.
-pub(super) fn window(len: usize, room: usize, at: usize) -> std::ops::Range<usize> {
+pub(crate) fn window(len: usize, room: usize, at: usize) -> std::ops::Range<usize> {
     let shown = len.min(room);
     let start = at.saturating_sub(shown / 2).min(len - shown);
     start..start + shown
@@ -669,10 +669,10 @@ pub(super) fn action_row(p: &mut Painter, v: &View, top: f32, label: &str) -> Op
         false,
     );
     let button_w = 34.0 + button.width + 34.0;
-    p.fill_rect(FORM_X, top, button_w, 52.0, pal.action);
+    p.fill_box(FORM_X, top, button_w, 52.0, pal.action);
     p.put(&button, FORM_X + 34.0, top + (52.0 - button.height) / 2.0);
     if v.form.focus == Focus::LogIn {
-        p.border(FORM_X - 4.0, top - 4.0, button_w + 8.0, 60.0, 1.0, pal.text);
+        p.border_box(FORM_X - 4.0, top - 4.0, button_w + 8.0, 60.0, 1.0, pal.text);
     }
     p.hit(FORM_X, top, button_w, 52.0, Target::LogIn);
 

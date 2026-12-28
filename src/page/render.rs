@@ -28,14 +28,16 @@ use tiny_skia::{
 use super::css::{parse_color, parse_length_px, resolve_style, ComputedStyle, Rgba, Stylesheet};
 use super::diagnostics::{Problem, ProblemBag};
 use super::html::{is_safe_local_asset_url, Element, HtmlDoc, Node};
+use super::preview::PreviewPreset;
 use super::spec::find_slot;
 use crate::brand::{Palette, Rgb};
-use crate::protocol::{Layout, MessageKind, Power, PowerAction, State, User};
+use crate::protocol::{MessageKind, PowerAction, RunningSession, State};
 use crate::ui::form::{guest_running, Focus, Form, Row, Screen};
 use crate::ui::paint::icons::{self, Icon};
 use crate::ui::paint::text::{Face, Style as TextStyle};
 use crate::ui::paint::{Area, Look, Painter};
 use crate::ui::screens::{self, login, Clock, Target};
+use chrono::{Datelike, TimeZone};
 
 /// Loaded, validated Agent Page ready to draw on every frame with cached assets.
 pub struct LoadedPage {
@@ -50,9 +52,15 @@ pub struct LoadedPage {
     pub has_session_slot: bool,
     pub has_layout_slot: bool,
     pub has_osk_slot: bool,
+    pub fingerprint: String,
 }
 
 impl LoadedPage {
+    pub fn with_fingerprint(mut self, fingerprint: String) -> Self {
+        self.fingerprint = fingerprint;
+        self
+    }
+
     pub fn compile(
         doc: HtmlDoc,
         sheet: Stylesheet,
@@ -108,10 +116,11 @@ impl LoadedPage {
             has_session_slot,
             has_layout_slot,
             has_osk_slot,
+            fingerprint: String::new(),
         }
     }
 
-    /// Render the Agent Page (plus safe host-controlled modal overlays) into `target`.
+    /// Render the Agent Page (plus cohesive, host-protected overlays) into `target`.
     pub fn draw(
         &self,
         look: &mut Look,
@@ -127,20 +136,13 @@ impl LoadedPage {
             base_bg.0, base_bg.1, base_bg.2, 255,
         ));
 
-        // Safe host-controlled overlays always take over the full screen when active.
-        if view.form.question.is_some()
+        let is_overlay = view.form.question.is_some()
             || crate::ui::osk::visible(view.form, view.state)
-            || view.form.talking()
-        {
-            let mut painter = look.begin(target);
-            screens::draw(&mut painter, view);
-            return Ok(painter.into_hits());
-        }
+            || view.form.talking();
+        let state_attrs = build_state_attrs(view, false);
 
-        let state_attrs = build_state_attrs(view);
         let mut tree: TaffyTree<NodeKind> = TaffyTree::new();
         let mut records: Vec<BoxRecord> = Vec::new();
-
         let root_style = TaffyStyle {
             display: Display::Block,
             size: TaffySize {
@@ -186,11 +188,12 @@ impl LoadedPage {
                 look,
                 view,
                 self,
+                vw,
+                vh,
             );
             taffy::LayoutOutput::from_outer_size(size)
         })?;
 
-        // Collect resolved paint list with absolute coordinates and stacking order.
         let mut paint_list: Vec<PaintItem> = Vec::new();
         let mut dom_order = 0usize;
         for &child in tree.children(root_id)?.iter() {
@@ -208,9 +211,57 @@ impl LoadedPage {
         }
         paint_list.sort_by_key(|item| (item.z_index, item.order));
 
+        let root_theme = records
+            .iter()
+            .find(|r| r.kind == BoxKind::Element)
+            .map(|r| {
+                SlotTheme::from_style(
+                    &r.style,
+                    look.brand.palette,
+                    r.style.font_size.unwrap_or(16.0),
+                    vw,
+                    vh,
+                )
+            })
+            .unwrap_or_else(|| SlotTheme::from_palette(look.brand.palette));
+
+        // Paint the Agent Page's root canvas first (background image, gradient,
+        // color, border). For protected modal states (`conversation`, `shutdown`,
+        // `keyboard`), skip child cards/text/slots and apply a protective scrim
+        // so author HTML can never ghost behind or spoof PAM/power/OSK UI (H16),
+        // then render the host-owned screen with the page's resolved
+        // `--reclogin-*` palette and radius tokens.
+        if is_overlay {
+            {
+                let mut painter = look.begin_raw(target);
+                for item in &paint_list {
+                    let rec = &records[item.record_idx];
+                    if rec.kind != BoxKind::Element || !rec.ancestor_ids.is_empty() {
+                        continue;
+                    }
+                    paint_item(self, &mut painter, rec, item, view, vw, vh);
+                }
+                fill_scrim(painter.pixmap_mut(), root_theme.surface_sunken, 155);
+            }
+            let mut painter = look.begin_overlay(target, root_theme.to_palette(), root_theme.radius);
+            screens::draw(&mut painter, view);
+            return Ok(painter.into_hits());
+        }
+
         let mut painter = look.begin_raw(target);
+        let mut session_anchor: Option<(f32, f32, f32, f32, SlotTheme)> = None;
+        let mut auth_anchor: Option<(f32, f32, f32, f32, SlotTheme)> = None;
         for item in &paint_list {
             let rec = &records[item.record_idx];
+            if rec.kind == BoxKind::Slot {
+                let fs = rec.style.font_size.unwrap_or(16.0);
+                let theme = SlotTheme::from_style(&rec.style, painter.palette(), fs, vw, vh);
+                match rec.slot_name.as_deref() {
+                    Some("session") => session_anchor = Some((item.x, item.y, item.w, item.h, theme)),
+                    Some("auth") => auth_anchor = Some((item.x, item.y, item.w, item.h, theme)),
+                    _ => {}
+                }
+            }
             paint_item(self, &mut painter, rec, item, view, vw, vh);
         }
 
@@ -220,6 +271,7 @@ impl LoadedPage {
             draw_omitted_safety_bar(
                 &mut painter,
                 view,
+                &root_theme,
                 vw,
                 vh,
                 !self.has_layout_slot && view.state.layouts.len() > 1,
@@ -227,33 +279,178 @@ impl LoadedPage {
             );
         }
 
-        // Always draw open session menu on top of everything.
+        // Always draw open session menu on top of everything, anchored near
+        // the session slot and themed with its resolved `--reclogin-*` tokens.
         if view.form.menu.is_some() {
-            draw_session_menu_overlay(&mut painter, view, vw, vh);
+            let anchor = session_anchor.as_ref().or(auth_anchor.as_ref());
+            let menu_theme = anchor.map_or(&root_theme, |a| &a.4);
+            let rect = anchor.map(|a| (a.0, a.1, a.2, a.3));
+            draw_session_menu_overlay(&mut painter, view, menu_theme, rect, vw, vh);
         }
 
         Ok(painter.into_hits())
     }
+
+    /// Render the secondary-monitor ambient screen with `[data-screen="second"]`
+    /// styling, zero interactive slots, and zero hit areas.
+    pub fn draw_second(
+        &self,
+        look: &mut Look,
+        target: &mut Pixmap,
+        state: &State,
+    ) -> Result<()> {
+        let (w, h) = (target.width(), target.height());
+        let (vw, vh) = (w as f32, h as f32);
+        let base_bg = look.brand.palette.surface_sunken;
+        target.fill(tiny_skia::Color::from_rgba8(
+            base_bg.0, base_bg.1, base_bg.2, 255,
+        ));
+
+        let mut state_attrs = BTreeMap::new();
+        state_attrs.insert("data-screen".to_string(), "second".to_string());
+        if guest_running(state) {
+            state_attrs.insert("data-guest-running".to_string(), "true".to_string());
+        }
+
+        let mut tree: TaffyTree<NodeKind> = TaffyTree::new();
+        let mut records: Vec<BoxRecord> = Vec::new();
+        let root_style = TaffyStyle {
+            display: Display::Block,
+            size: TaffySize {
+                width: Dimension::length(vw),
+                height: Dimension::length(vh),
+            },
+            ..Default::default()
+        };
+        let root_id = tree.new_leaf_with_context(root_style, NodeKind::Root)?;
+        for node in &self.doc.roots {
+            if let Node::Element(el) = node {
+                if let Some(cid) = build_layout_node(
+                    &mut tree,
+                    el,
+                    &[],
+                    &self.sheet,
+                    vw,
+                    vh,
+                    &state_attrs,
+                    None,
+                    &mut records,
+                    None,
+                    None,
+                    self,
+                )? {
+                    tree.add_child(root_id, cid)?;
+                }
+            }
+        }
+        let available = TaffySize {
+            width: AvailableSpace::Definite(vw),
+            height: AvailableSpace::Definite(vh),
+        };
+        tree.compute_layout_with_measure(root_id, available, |inputs, _, ctx, _| {
+            taffy::LayoutOutput::from_outer_size(measure_approx(
+                inputs.known_dimensions,
+                inputs.available_space,
+                ctx,
+                &records,
+            ))
+        })?;
+        let mut paint_list = Vec::new();
+        let mut order = 0usize;
+        for &child in tree.children(root_id)?.iter() {
+            collect_paint_items(
+                &tree,
+                child,
+                0.0,
+                0.0,
+                None,
+                1.0,
+                &records,
+                &mut paint_list,
+                &mut order,
+            )?;
+        }
+        paint_list.sort_by_key(|item| (item.z_index, item.order));
+
+        let root_theme = records
+            .iter()
+            .find(|r| r.kind == BoxKind::Element)
+            .map(|r| {
+                SlotTheme::from_style(
+                    &r.style,
+                    look.brand.palette,
+                    r.style.font_size.unwrap_or(16.0),
+                    vw,
+                    vh,
+                )
+            })
+            .unwrap_or_else(|| SlotTheme::from_palette(look.brand.palette));
+
+        let dummy_form = Form::new(state);
+        let dummy_clock = Clock::at(Local::now(), state.clock_24h);
+        let dummy_view = login::View {
+            state,
+            form: &dummy_form,
+            clock: &dummy_clock,
+        };
+        let has_second_rule = stylesheet_mentions_screen(&self.sheet, "second");
+
+        {
+            let mut painter = look.begin_raw(target);
+            for item in &paint_list {
+                let rec = &records[item.record_idx];
+                if rec.kind == BoxKind::Slot {
+                    continue;
+                }
+                if !has_second_rule && (rec.kind != BoxKind::Element || !rec.ancestor_ids.is_empty())
+                {
+                    continue;
+                }
+                paint_item(self, &mut painter, rec, item, &dummy_view, vw, vh);
+            }
+            if !has_second_rule {
+                fill_scrim(painter.pixmap_mut(), root_theme.surface_sunken, 125);
+            }
+        }
+        let mut painter = look.begin_overlay(target, root_theme.to_palette(), root_theme.radius);
+        screens::second::draw(&mut painter);
+        Ok(())
+    }
 }
 
-/// Drawn-page H16 verification across three standard login screen viewports.
-/// Checks that every required slot is visible, inside viewport bounds, meets
-/// its minimum dimensions, and is not covered by an opaque element painted later.
+fn fill_scrim(pixmap: &mut Pixmap, color: Rgb, alpha: u8) {
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(color.0, color.1, color.2, alpha);
+    if let Some(rect) = SkiaRect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32)
+    {
+        pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+    }
+}
+
+fn stylesheet_mentions_screen(sheet: &Stylesheet, screen_name: &str) -> bool {
+    sheet.rules.iter().any(|r| {
+        r.selectors.iter().any(|sel| {
+            sel.parts.iter().any(|(_, comp)| {
+                comp.attrs.iter().any(|a| {
+                    a.name == "data-screen" && a.value.as_deref() == Some(screen_name)
+                })
+            })
+        })
+    })
+}
+
+/// Drawn-page H16 verification across three standard login screen viewports
+/// and five key states (`login`, `other`, `wrong-password`, `expired-password`,
+/// `shutdown`). Checks that every declared slot stays visible, enabled, inside
+/// viewport bounds, meets its minimum dimensions, and is not covered by an
+/// opaque element painted later.
 pub fn verify_drawn(
     doc: &HtmlDoc,
     sheet: &Stylesheet,
     errors: &mut ProblemBag,
 ) {
     let viewports = [(1920.0f32, 1080.0f32), (1280.0, 800.0), (1024.0, 768.0)];
-    let sample_state = verification_state();
-    let sample_form = Form::new(&sample_state);
-    let sample_clock = Clock::at(Local::now(), true);
-    let view = login::View {
-        state: &sample_state,
-        form: &sample_form,
-        clock: &sample_clock,
-    };
-    let state_attrs = build_state_attrs(&view);
+    let now = Local::now();
     let empty_page = LoadedPage {
         doc: doc.clone(),
         sheet: sheet.clone(),
@@ -263,191 +460,213 @@ pub fn verify_drawn(
         has_session_slot: doc.slots.contains_key("session"),
         has_layout_slot: doc.slots.contains_key("layout"),
         has_osk_slot: doc.slots.contains_key("osk"),
+        fingerprint: String::new(),
     };
 
-    for (vw, vh) in viewports {
-        let Ok(mut tree) = build_verify_tree(doc, sheet, vw, vh, &state_attrs, &empty_page) else {
-            continue;
+    for preset in PreviewPreset::VERIFY_STATES {
+        let state_name = preset.as_str();
+        let (sample_state, sample_form, _) = preset.build(None, now);
+        let sample_clock = Clock::at(now, sample_state.clock_24h);
+        let view = login::View {
+            state: &sample_state,
+            form: &sample_form,
+            clock: &sample_clock,
         };
-        let (root_id, records) = tree.1;
-        let available = TaffySize {
-            width: AvailableSpace::Definite(vw),
-            height: AvailableSpace::Definite(vh),
-        };
-        if tree
-            .0
-            .compute_layout_with_measure(root_id, available, |inputs, _, ctx, _| {
-                taffy::LayoutOutput::from_outer_size(measure_approx(
-                    inputs.known_dimensions,
-                    inputs.available_space,
-                    ctx,
-                    &records,
-                ))
-            })
-            .is_err()
-        {
-            continue;
-        }
-        let mut paint_list = Vec::new();
-        let mut order = 0usize;
-        if let Ok(children) = tree.0.children(root_id) {
-            for child in children {
-                let _ = collect_paint_items(
-                    &tree.0,
-                    child,
-                    0.0,
-                    0.0,
-                    None,
-                    1.0,
-                    &records,
-                    &mut paint_list,
-                    &mut order,
-                );
-            }
-        }
-        paint_list.sort_by_key(|item| (item.z_index, item.order));
+        let state_attrs = build_state_attrs(&view, false);
 
-        for (idx, item) in paint_list.iter().enumerate() {
-            let rec = &records[item.record_idx];
-            if rec.kind != BoxKind::Slot {
-                continue;
-            }
-            let Some(slot_name) = rec.slot_name.as_deref() else {
-                continue;
-            };
-            let Some(def) = find_slot(slot_name) else {
-                continue;
-            };
-            let (x, y, w, h) = (item.x, item.y, item.w, item.h);
+        for (vw, vh) in viewports {
             let vp_label = format!("{}x{}", vw as u32, vh as u32);
-            if w < def.min_w - 0.5 || h < def.min_h - 0.5 {
-                errors.push(
-                    Problem::new(
-                        "slot-too-small",
-                        format!(
-                            "At {vp_label}, protected slot `<ap-slot name=\"{slot_name}\">` is {w:.0}×{h:.0}px (minimum {}×{}px).",
-                            def.min_w as u32, def.min_h as u32
-                        ),
-                        rec.line,
-                        rec.column,
-                    )
-                    .with_param("slot", slot_name),
-                );
+            let Ok(mut tree) = build_verify_tree(doc, sheet, vw, vh, &state_attrs, &empty_page)
+            else {
+                continue;
+            };
+            let (root_id, records) = tree.1;
+            let available = TaffySize {
+                width: AvailableSpace::Definite(vw),
+                height: AvailableSpace::Definite(vh),
+            };
+            if tree
+                .0
+                .compute_layout_with_measure(root_id, available, |inputs, _, ctx, _| {
+                    taffy::LayoutOutput::from_outer_size(measure_approx(
+                        inputs.known_dimensions,
+                        inputs.available_space,
+                        ctx,
+                        &records,
+                    ))
+                })
+                .is_err()
+            {
+                continue;
             }
-            if x < -1.0 || y < -1.0 || x + w > vw + 1.0 || y + h > vh + 1.0 {
-                errors.push(
-                    Problem::new(
-                        "slot-offscreen",
-                        format!(
-                            "At {vp_label}, protected slot `<ap-slot name=\"{slot_name}\">` extends outside the viewport ({x:.0},{y:.0}..{:.0},{:.0}).",
-                            x + w,
-                            y + h
-                        ),
-                        rec.line,
-                        rec.column,
-                    )
-                    .with_param("slot", slot_name),
-                );
+            let mut paint_list = Vec::new();
+            let mut order = 0usize;
+            if let Ok(children) = tree.0.children(root_id) {
+                for child in children {
+                    let _ = collect_paint_items(
+                        &tree.0,
+                        child,
+                        0.0,
+                        0.0,
+                        None,
+                        1.0,
+                        &records,
+                        &mut paint_list,
+                        &mut order,
+                    );
+                }
             }
-            if item.effective_opacity < 0.85 {
-                errors.push(
-                    Problem::new(
-                        "slot-faded",
-                        format!(
-                            "At {vp_label}, protected slot `<ap-slot name=\"{slot_name}\">` has effective opacity {:.2} (minimum 0.85).",
-                            item.effective_opacity
-                        ),
-                        rec.line,
-                        rec.column,
-                    )
-                    .with_param("slot", slot_name),
-                );
-            }
-            // Check if any opaque painted box later in stacking order covers >= 15% of the slot.
-            let slot_area = (w * h).max(1.0);
-            for later in &paint_list[idx + 1..] {
-                let lrec = &records[later.record_idx];
-                // Skip descendants or transparent boxes.
-                if lrec.ancestor_ids.contains(&item.record_idx) {
+            paint_list.sort_by_key(|item| (item.z_index, item.order));
+
+            let mut seen_slots = std::collections::BTreeSet::new();
+            for (idx, item) in paint_list.iter().enumerate() {
+                let rec = &records[item.record_idx];
+                if rec.kind != BoxKind::Slot {
                     continue;
                 }
-                let is_opaque_cover = match lrec.kind {
-                    BoxKind::Image | BoxKind::Svg => later.effective_opacity >= 0.4,
-                    BoxKind::Element => {
-                        lrec.has_opaque_background(later.effective_opacity)
-                    }
-                    BoxKind::Slot | BoxKind::Text => true,
+                let Some(slot_name) = rec.slot_name.as_deref() else {
+                    continue;
                 };
-                if !is_opaque_cover {
+                seen_slots.insert(slot_name.to_string());
+                let Some(def) = find_slot(slot_name) else {
                     continue;
+                };
+                let (x, y, w, h) = (item.x, item.y, item.w, item.h);
+                if rec.style.visibility.as_deref() == Some("hidden") {
+                    errors.push(
+                        Problem::new(
+                            "slot-hidden",
+                            format!(
+                                "At {vp_label} (state `{state_name}`), protected slot `<ap-slot name=\"{slot_name}\">` has `visibility: hidden`."
+                            ),
+                            rec.line,
+                            rec.column,
+                        )
+                        .with_param("slot", slot_name)
+                        .with_param("state", state_name),
+                    );
                 }
-                let ix0 = x.max(later.x);
-                let iy0 = y.max(later.y);
-                let ix1 = (x + w).min(later.x + later.w);
-                let iy1 = (y + h).min(later.y + later.h);
-                if ix1 > ix0 && iy1 > iy0 {
-                    let cover = ((ix1 - ix0) * (iy1 - iy0)) / slot_area;
-                    if cover >= 0.15 {
-                        errors.push(
-                            Problem::new(
-                                "slot-covered",
-                                format!(
-                                    "At {vp_label}, protected slot `<ap-slot name=\"{slot_name}\">` is {:.0}% covered by `<{}>` (line {}). Move or lower the covering element.",
-                                    cover * 100.0,
-                                    lrec.tag,
-                                    lrec.line
-                                ),
-                                rec.line,
-                                rec.column,
-                            )
-                            .with_param("slot", slot_name),
-                        );
-                        break;
+                if rec.style.pointer_events.as_deref() == Some("none") {
+                    errors.push(
+                        Problem::new(
+                            "slot-disabled",
+                            format!(
+                                "At {vp_label} (state `{state_name}`), protected slot `<ap-slot name=\"{slot_name}\">` has `pointer-events: none`."
+                            ),
+                            rec.line,
+                            rec.column,
+                        )
+                        .with_param("slot", slot_name)
+                        .with_param("state", state_name),
+                    );
+                }
+                if w < def.min_w - 0.5 || h < def.min_h - 0.5 {
+                    errors.push(
+                        Problem::new(
+                            "slot-too-small",
+                            format!(
+                                "At {vp_label} (state `{state_name}`), protected slot `<ap-slot name=\"{slot_name}\">` is {w:.0}×{h:.0}px (minimum {}×{}px).",
+                                def.min_w as u32, def.min_h as u32
+                            ),
+                            rec.line,
+                            rec.column,
+                        )
+                        .with_param("slot", slot_name)
+                        .with_param("state", state_name),
+                    );
+                }
+                if x < -1.0 || y < -1.0 || x + w > vw + 1.0 || y + h > vh + 1.0 {
+                    errors.push(
+                        Problem::new(
+                            "slot-offscreen",
+                            format!(
+                                "At {vp_label} (state `{state_name}`), protected slot `<ap-slot name=\"{slot_name}\">` extends outside the viewport ({x:.0},{y:.0}..{:.0},{:.0}).",
+                                x + w,
+                                y + h
+                            ),
+                            rec.line,
+                            rec.column,
+                        )
+                        .with_param("slot", slot_name)
+                        .with_param("state", state_name),
+                    );
+                }
+                if item.effective_opacity < 0.85 {
+                    errors.push(
+                        Problem::new(
+                            "slot-faded",
+                            format!(
+                                "At {vp_label} (state `{state_name}`), protected slot `<ap-slot name=\"{slot_name}\">` has effective opacity {:.2} (minimum 0.85).",
+                                item.effective_opacity
+                            ),
+                            rec.line,
+                            rec.column,
+                        )
+                        .with_param("slot", slot_name)
+                        .with_param("state", state_name),
+                    );
+                }
+                // Check if any opaque painted box later in stacking order covers >= 15% of the slot.
+                let slot_area = (w * h).max(1.0);
+                for later in &paint_list[idx + 1..] {
+                    let lrec = &records[later.record_idx];
+                    if lrec.ancestor_ids.contains(&item.record_idx) {
+                        continue;
                     }
+                    let is_opaque_cover = match lrec.kind {
+                        BoxKind::Image | BoxKind::Svg => later.effective_opacity >= 0.4,
+                        BoxKind::Element => lrec.has_opaque_background(later.effective_opacity),
+                        BoxKind::Slot | BoxKind::Text => true,
+                    };
+                    if !is_opaque_cover {
+                        continue;
+                    }
+                    let ix0 = x.max(later.x);
+                    let iy0 = y.max(later.y);
+                    let ix1 = (x + w).min(later.x + later.w);
+                    let iy1 = (y + h).min(later.y + later.h);
+                    if ix1 > ix0 && iy1 > iy0 {
+                        let cover = ((ix1 - ix0) * (iy1 - iy0)) / slot_area;
+                        if cover >= 0.15 {
+                            errors.push(
+                                Problem::new(
+                                    "slot-covered",
+                                    format!(
+                                        "At {vp_label} (state `{state_name}`), protected slot `<ap-slot name=\"{slot_name}\">` is {:.0}% covered by `<{}>` (line {}). Move or lower the covering element.",
+                                        cover * 100.0,
+                                        lrec.tag,
+                                        lrec.line
+                                    ),
+                                    rec.line,
+                                    rec.column,
+                                )
+                                .with_param("slot", slot_name)
+                                .with_param("state", state_name),
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Ensure no state selector (`display: none`) hid a declared slot.
+            for (slot_name, loc) in &doc.slots {
+                if !seen_slots.contains(slot_name) {
+                    errors.push(
+                        Problem::new(
+                            "slot-hidden",
+                            format!(
+                                "At {vp_label} (state `{state_name}`), protected slot `<ap-slot name=\"{slot_name}\">` is hidden (`display: none` on the slot or an ancestor)."
+                            ),
+                            loc.line,
+                            loc.column,
+                        )
+                        .with_param("slot", slot_name.as_str())
+                        .with_param("state", state_name),
+                    );
                 }
             }
         }
-    }
-}
-
-fn verification_state() -> State {
-    State {
-        hostname: "host".into(),
-        root: Some("A".into()),
-        users: vec![
-            User {
-                name: "ada".into(),
-                real_name: "Ada".into(),
-                logged_in: false,
-            },
-            User {
-                name: "kai".into(),
-                real_name: "Kai".into(),
-                logged_in: false,
-            },
-        ],
-        sessions: Vec::new(),
-        last_session_for: BTreeMap::new(),
-        last_user: None,
-        layouts: vec![Layout {
-            name: "us".into(),
-            label: "English (US)".into(),
-            xkb_layout: "us".into(),
-            xkb_variant: String::new(),
-            xkb_model: String::new(),
-            xkb_options: String::new(),
-        }],
-        current_layout: "us".into(),
-        power: Power {
-            sleep: true,
-            restart: true,
-            shut_down: true,
-        },
-        guest_offered: false,
-        others_logged_in: Vec::new(),
-        running: Vec::new(),
-        clock_24h: true,
-        idle_seconds: None,
     }
 }
 
@@ -497,21 +716,58 @@ fn build_verify_tree(
     Ok((tree, (root_id, records)))
 }
 
-fn build_state_attrs(view: &login::View) -> BTreeMap<String, String> {
+fn build_state_attrs(view: &login::View, second_screen: bool) -> BTreeMap<String, String> {
     let mut attrs = BTreeMap::new();
-    let screen = match view.form.screen(view.state) {
-        Screen::Login => "login",
-        Screen::Return => "return",
-        Screen::Guest => "guest",
-        Screen::Other => "other",
-        Screen::NoUsers => "no-users",
+    let screen = if second_screen {
+        "second"
+    } else if view.form.question.is_some() {
+        "shutdown"
+    } else if crate::ui::osk::visible(view.form, view.state) {
+        "keyboard"
+    } else if view.form.talking() {
+        "conversation"
+    } else {
+        match view.form.screen(view.state) {
+            Screen::Login => "login",
+            Screen::Return => "return",
+            Screen::Guest => "guest",
+            Screen::Other => "other",
+            Screen::NoUsers => "no-users",
+        }
     };
     attrs.insert("data-screen".to_string(), screen.to_string());
     if let Row::User(name) = &view.form.row {
         attrs.insert("data-user".to_string(), name.clone());
     }
-    if matches!(view.form.notice, Some((MessageKind::Error, _))) {
+    if matches!(view.form.notice, Some((MessageKind::Error, _)))
+        || view
+            .form
+            .talk
+            .messages
+            .iter()
+            .any(|(kind, _)| *kind == MessageKind::Error)
+    {
         attrs.insert("data-error".to_string(), "true".to_string());
+    }
+    if view.form.busy {
+        attrs.insert("data-busy".to_string(), "true".to_string());
+    }
+    if view.form.caps_lock {
+        attrs.insert("data-caps-lock".to_string(), "true".to_string());
+    }
+    if view.form.menu.is_some() {
+        attrs.insert("data-menu-open".to_string(), "true".to_string());
+    }
+    if guest_running(view.state) {
+        attrs.insert("data-guest-running".to_string(), "true".to_string());
+    }
+    if let Some(action) = view.form.question {
+        let val = match action {
+            PowerAction::Restart => "restart",
+            PowerAction::ShutDown => "shut-down",
+            PowerAction::Sleep => "sleep",
+        };
+        attrs.insert("data-power-action".to_string(), val.to_string());
     }
     attrs
 }
@@ -1092,13 +1348,19 @@ fn to_taffy_style(cs: &ComputedStyle, tag: &str, vw: f32, vh: f32) -> TaffyStyle
         s.padding.left = v;
     }
 
-    // Border widths
-    if let Some(bw) = parse_border_width(cs, fs, vw, vh) {
+    // Border widths (all sides, plus per-side overrides)
+    let all_bw = parse_border_width(cs, fs, vw, vh).unwrap_or(0.0);
+    let side_w = |prop: &str| parse_side_border(cs, prop, fs, vw, vh).map_or(all_bw, |(w, _, _)| w);
+    let bt = side_w("border-top");
+    let br = side_w("border-right");
+    let bb = side_w("border-bottom");
+    let bl = side_w("border-left");
+    if bt > 0.0 || br > 0.0 || bb > 0.0 || bl > 0.0 {
         s.border = TaffyRect {
-            left: LengthPercentage::length(bw),
-            right: LengthPercentage::length(bw),
-            top: LengthPercentage::length(bw),
-            bottom: LengthPercentage::length(bw),
+            top: LengthPercentage::length(bt),
+            right: LengthPercentage::length(br),
+            bottom: LengthPercentage::length(bb),
+            left: LengthPercentage::length(bl),
         };
     }
 
@@ -1307,6 +1569,7 @@ fn parse_grid_line(raw: &str) -> taffy::geometry::Line<GridPlacement<String>> {
 // ---------------------------------------------------------------------------
 // Leaf measurement
 
+#[allow(clippy::too_many_arguments)]
 fn measure_with_look(
     known: TaffySize<Option<f32>>,
     available: TaffySize<AvailableSpace>,
@@ -1315,6 +1578,8 @@ fn measure_with_look(
     look: &mut Look,
     view: &login::View,
     page: &LoadedPage,
+    vw: f32,
+    vh: f32,
 ) -> TaffySize<f32> {
     let Some(NodeKind::Box(idx)) = context else {
         return TaffySize::ZERO;
@@ -1361,13 +1626,16 @@ fn measure_with_look(
         }
         BoxKind::Slot => {
             let slot = rec.slot_name.as_deref().unwrap_or("");
-            let (iw, ih) = measure_slot(slot, view, page);
+            let (iw, ih) = measure_slot(slot, view, page, vw, vh);
             TaffySize {
                 width: known.width.unwrap_or(iw),
                 height: known.height.unwrap_or(ih),
             }
         }
-        BoxKind::Element => TaffySize::ZERO,
+        BoxKind::Element => TaffySize {
+            width: known.width.unwrap_or(0.0),
+            height: known.height.unwrap_or(0.0),
+        },
     }
 }
 
@@ -1410,7 +1678,10 @@ fn measure_approx(
                 height: known.height.unwrap_or(ih),
             }
         }
-        BoxKind::Element => TaffySize::ZERO,
+        BoxKind::Element => TaffySize {
+            width: known.width.unwrap_or(0.0),
+            height: known.height.unwrap_or(0.0),
+        },
     }
 }
 
@@ -1433,32 +1704,63 @@ fn fit_intrinsic(known: TaffySize<Option<f32>>, iw: f32, ih: f32) -> TaffySize<f
     }
 }
 
-fn measure_slot(slot: &str, view: &login::View, page: &LoadedPage) -> (f32, f32) {
+fn slot_scale(vw: f32, vh: f32) -> f32 {
+    (vw / 1600.0).min(vh / 900.0).clamp(0.75, 1.0)
+}
+
+fn measure_slot(slot: &str, view: &login::View, page: &LoadedPage, vw: f32, vh: f32) -> (f32, f32) {
+    let s = slot_scale(vw, vh);
     match slot {
         "users" => {
+            let screen = view.form.screen(view.state);
+            if screen == Screen::NoUsers {
+                return (420.0 * s, 230.0 * s);
+            }
             let rows = view.state.users.len() + usize::from(view.state.guest_offered) + 1;
-            let h = 34.0 + (rows.clamp(2, 6) as f32) * 58.0;
-            (320.0, h)
+            let row_h = 68.0 * s;
+            let h = 30.0 * s + (rows.clamp(2, 6) as f32) * row_h;
+            (420.0 * s, h)
         }
         "auth" => {
-            let mut h = 230.0;
-            if !page.has_session_slot && view.form.picker(view.state) {
-                h += 48.0;
+            let screen = view.form.screen(view.state);
+            let mut h = match screen {
+                Screen::Other | Screen::NoUsers => 396.0 * s,
+                Screen::Guest => {
+                    if guest_running(view.state) {
+                        320.0 * s
+                    } else {
+                        300.0 * s
+                    }
+                }
+                Screen::Return => 280.0 * s,
+                Screen::Login => 308.0 * s,
+            };
+            if view.form.notice.is_some() {
+                h += 28.0 * s;
             }
-            (440.0, h)
+            if view.form.caps_lock && screen.has_password() {
+                h += 26.0 * s;
+            }
+            if !page.has_session_slot && view.form.picker(view.state) {
+                h += 48.0 * s;
+            }
+            (560.0 * s, h)
         }
         "power" => {
             let count = usize::from(view.state.power.sleep)
                 + usize::from(view.state.power.restart)
                 + usize::from(view.state.power.shut_down);
-            ((count.max(1) as f32) * 110.0, 44.0)
+            ((count.max(1) as f32) * 116.0 * s, 44.0 * s)
         }
-        "session" => (220.0, 40.0),
-        "clock" => (220.0, 88.0),
-        "brand" => (220.0, 40.0),
-        "layout" => (180.0, 40.0),
-        "osk" => (190.0, 40.0),
-        _ => (120.0, 40.0),
+        "session" => (260.0 * s, 40.0 * s),
+        "clock" => (240.0 * s, 94.0 * s),
+        "brand" => (240.0 * s, 44.0 * s),
+        "layout" => {
+            let extra = view.state.layouts.len().saturating_sub(1) as f32 * 88.0 * s;
+            (180.0 * s + extra, 44.0 * s)
+        }
+        "osk" => (210.0 * s, 44.0 * s),
+        _ => (120.0 * s, 40.0 * s),
     }
 }
 
@@ -1540,7 +1842,8 @@ fn paint_item(
 
             let theme = SlotTheme::from_style(&rec.style, p.palette(), fs, vw, vh);
             let slot_name = rec.slot_name.as_deref().unwrap_or("");
-            draw_slot(p, slot_name, view, page, &theme, x, y, w, h);
+            let s = slot_scale(vw, vh);
+            draw_slot(p, slot_name, view, page, &theme, x, y, w, h, s);
         }
     }
 }
@@ -1906,50 +2209,103 @@ fn draw_border(
     opacity: f32,
     clip: Option<&Mask>,
 ) {
-    let Some(bw) = parse_border_width(cs, fs, vw, vh) else {
-        return;
-    };
-    if bw <= 0.0 {
+    let has_side = cs.get_resolved("border-top").is_some()
+        || cs.get_resolved("border-right").is_some()
+        || cs.get_resolved("border-bottom").is_some()
+        || cs.get_resolved("border-left").is_some();
+    if let Some(bw) = parse_border_width(cs, fs, vw, vh) {
+        if bw > 0.0 {
+            let style_str = cs
+                .get_resolved("border-style")
+                .or_else(|| cs.get_resolved("border"))
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if !(style_str.contains("none")
+                && !style_str.contains("solid")
+                && !style_str.contains("dashed"))
+            {
+                let color = cs
+                    .get_resolved("border-color")
+                    .and_then(|s| parse_color(&s))
+                    .or_else(|| {
+                        cs.get_resolved("border").and_then(|b| {
+                            split_css_tokens(&b)
+                                .into_iter()
+                                .find_map(|t| parse_color(&t))
+                        })
+                    })
+                    .unwrap_or(Rgba::rgb(255, 255, 255));
+                let a = (f32::from(color.a) * opacity).round() as u8;
+                if a > 0 {
+                    let half = bw / 2.0;
+                    if let Some(path) = rounded_rect_path(
+                        x + half,
+                        y + half,
+                        (w - bw).max(0.0),
+                        (h - bw).max(0.0),
+                        (radius - half).max(0.0),
+                    ) {
+                        let mut stroke = Stroke {
+                            width: bw,
+                            line_cap: LineCap::Round,
+                            line_join: LineJoin::Round,
+                            ..Default::default()
+                        };
+                        if style_str.contains("dashed") {
+                            stroke.dash = StrokeDash::new(vec![bw * 4.0, bw * 3.0], 0.0);
+                        }
+                        let mut paint = Paint::default();
+                        paint.set_color_rgba8(color.r, color.g, color.b, a);
+                        paint.anti_alias = true;
+                        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), clip);
+                    }
+                }
+            }
+        }
+    }
+    if !has_side {
         return;
     }
-    let style_str = cs
-        .get_resolved("border-style")
-        .or_else(|| cs.get_resolved("border"))
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if style_str.contains("none") && !style_str.contains("solid") && !style_str.contains("dashed") {
-        return;
+    let sides = [
+        ("border-top", x, y, x + w, y),
+        ("border-right", x + w, y, x + w, y + h),
+        ("border-bottom", x, y + h, x + w, y + h),
+        ("border-left", x, y, x, y + h),
+    ];
+    for (prop, x0, y0, x1, y1) in sides {
+        let Some((bw, dashed, color)) = parse_side_border(cs, prop, fs, vw, vh) else {
+            continue;
+        };
+        if bw <= 0.0 {
+            continue;
+        }
+        let a = (f32::from(color.a) * opacity).round() as u8;
+        if a == 0 {
+            continue;
+        }
+        let half = bw / 2.0;
+        let (sx0, sy0, sx1, sy1) = match prop {
+            "border-top" => (x0, y0 + half, x1, y1 + half),
+            "border-bottom" => (x0, y0 - half, x1, y1 - half),
+            "border-left" => (x0 + half, y0, x1 + half, y1),
+            _ => (x0 - half, y0, x1 - half, y1),
+        };
+        let mut pb = PathBuilder::new();
+        pb.move_to(sx0, sy0);
+        pb.line_to(sx1, sy1);
+        if let Some(path) = pb.finish() {
+            let mut stroke = Stroke {
+                width: bw,
+                ..Default::default()
+            };
+            if dashed {
+                stroke.dash = StrokeDash::new(vec![bw * 4.0, bw * 3.0], 0.0);
+            }
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(color.r, color.g, color.b, a);
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), clip);
+        }
     }
-    let color = cs
-        .get_resolved("border-color")
-        .and_then(|s| parse_color(&s))
-        .or_else(|| {
-            cs.get_resolved("border").and_then(|b| {
-                split_css_tokens(&b).into_iter().find_map(|t| parse_color(&t))
-            })
-        })
-        .unwrap_or(Rgba::rgb(255, 255, 255));
-    let a = (f32::from(color.a) * opacity).round() as u8;
-    if a == 0 {
-        return;
-    }
-    let half = bw / 2.0;
-    let Some(path) = rounded_rect_path(x + half, y + half, (w - bw).max(0.0), (h - bw).max(0.0), (radius - half).max(0.0)) else {
-        return;
-    };
-    let mut stroke = Stroke {
-        width: bw,
-        line_cap: LineCap::Round,
-        line_join: LineJoin::Round,
-        ..Default::default()
-    };
-    if style_str.contains("dashed") {
-        stroke.dash = StrokeDash::new(vec![bw * 4.0, bw * 3.0], 0.0);
-    }
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(color.r, color.g, color.b, a);
-    paint.anti_alias = true;
-    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), clip);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2043,10 +2399,8 @@ fn draw_svg_tree(
 // Host-drawn protected `<ap-slot>` widgets themed via CSS custom properties
 
 struct SlotTheme {
-    #[allow(dead_code)]
     surface: Rgb,
     surface_sunken: Rgb,
-    #[allow(dead_code)]
     surface_raised: Rgb,
     text: Rgb,
     text_secondary: Rgb,
@@ -2063,6 +2417,45 @@ struct SlotTheme {
 }
 
 impl SlotTheme {
+    fn from_palette(pal: Palette) -> Self {
+        Self {
+            surface: pal.surface,
+            surface_sunken: pal.surface_sunken,
+            surface_raised: pal.surface_raised,
+            text: pal.text,
+            text_secondary: pal.text_secondary,
+            text_muted: pal.text_muted,
+            accent: pal.accent,
+            accent_ink: pal.accent_ink,
+            action: pal.action,
+            on_action: pal.on_action,
+            rule: pal.rule,
+            bad: pal.bad,
+            ok: pal.ok,
+            warn: pal.warn,
+            radius: 0.0,
+        }
+    }
+
+    fn to_palette(&self) -> Palette {
+        Palette {
+            surface: self.surface,
+            surface_raised: self.surface_raised,
+            surface_sunken: self.surface_sunken,
+            text: self.text,
+            text_secondary: self.text_secondary,
+            text_muted: self.text_muted,
+            rule: self.rule,
+            accent: self.accent,
+            accent_ink: self.accent_ink,
+            action: self.action,
+            on_action: self.on_action,
+            bad: self.bad,
+            warn: self.warn,
+            ok: self.ok,
+        }
+    }
+
     fn from_style(cs: &ComputedStyle, pal: Palette, fs: f32, vw: f32, vh: f32) -> Self {
         let hook = |name: &str, fallback: Rgb| -> Rgb {
             cs.vars
@@ -2085,7 +2478,7 @@ impl SlotTheme {
             .unwrap_or(0.0)
             .clamp(0.0, 24.0);
         Self {
-            surface: hook("--reclogin-surface", pal.surface_raised),
+            surface: hook("--reclogin-surface", pal.surface),
             surface_sunken: hook("--reclogin-surface-sunken", pal.surface_sunken),
             surface_raised: hook("--reclogin-surface-raised", pal.surface_raised),
             text,
@@ -2131,6 +2524,24 @@ fn stroke_rrect(p: &mut Painter, x: f32, y: f32, w: f32, h: f32, r: f32, bw: f32
 }
 
 #[allow(clippy::too_many_arguments)]
+fn stroke_dashed_rrect(p: &mut Painter, x: f32, y: f32, w: f32, h: f32, r: f32, color: Rgb) {
+    let bw = 1.0;
+    let half = 0.5;
+    if let Some(path) = rounded_rect_path(x + half, y + half, (w - bw).max(0.0), (h - bw).max(0.0), (r - half).max(0.0)) {
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(color.0, color.1, color.2, 255);
+        paint.anti_alias = false;
+        let stroke = Stroke {
+            width: bw,
+            dash: StrokeDash::new(vec![3.0, 3.0], 0.0),
+            ..Default::default()
+        };
+        p.pixmap_mut()
+            .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_slot(
     p: &mut Painter,
     slot: &str,
@@ -2141,35 +2552,46 @@ fn draw_slot(
     y: f32,
     w: f32,
     h: f32,
+    s: f32,
 ) {
     match slot {
-        "brand" => draw_brand_slot(p, t, x, y, w, h),
-        "clock" => draw_clock_slot(p, v, t, x, y, w, h),
-        "users" => draw_users_slot(p, v, t, x, y, w, h),
-        "auth" => draw_auth_slot(p, v, page, t, x, y, w, h),
-        "session" => draw_session_slot(p, v, t, x, y, w, h),
-        "power" => draw_power_slot(p, v, t, x, y, w, h),
-        "layout" => draw_layout_slot(p, v, t, x, y, w, h),
-        "osk" => draw_osk_slot(p, t, x, y, w, h),
+        "brand" => draw_brand_slot(p, t, x, y, w, h, s),
+        "clock" => draw_clock_slot(p, v, t, x, y, w, h, s),
+        "users" => draw_users_slot(p, v, t, x, y, w, h, s),
+        "auth" => draw_auth_slot(p, v, page, t, x, y, w, h, s),
+        "session" => draw_session_slot(p, v, t, x, y, w, h, s),
+        "power" => draw_power_slot(p, v, t, x, y, w, h, s),
+        "layout" => draw_layout_slot(p, v, t, x, y, w, h, s),
+        "osk" => draw_osk_slot(p, t, x, y, w, h, s),
         _ => {}
     }
 }
 
-fn draw_brand_slot(p: &mut Painter, t: &SlotTheme, x: f32, y: f32, _w: f32, h: f32) {
+fn draw_brand_slot(p: &mut Painter, t: &SlotTheme, x: f32, y: f32, _w: f32, h: f32, s: f32) {
     let name = p.brand().name.clone();
-    let style = TextStyle::new(Face::Serif, 26.0, t.text).tracking(-0.02);
-    let mark_size = 28.0_f32.min(h);
+    let style = TextStyle::new(Face::Serif, 30.0 * s, t.text).tracking(-0.02);
+    let mark_size = (34.0 * s).min(h);
     let cy = y + h / 2.0;
     p.mark(x, cy - mark_size / 2.0, mark_size, t.accent);
     let laid = p.lay(&[(&name, style)], None, false);
-    p.put(&laid, x + mark_size + 12.0, cy - laid.height / 2.0);
+    p.put(&laid, x + mark_size + 14.0 * s, cy - laid.height / 2.0);
 }
 
-fn draw_clock_slot(p: &mut Painter, v: &login::View, t: &SlotTheme, x: f32, y: f32, w: f32, _h: f32) {
+#[allow(clippy::too_many_arguments)]
+fn draw_clock_slot(
+    p: &mut Painter,
+    v: &login::View,
+    t: &SlotTheme,
+    x: f32,
+    y: f32,
+    w: f32,
+    _h: f32,
+    s: f32,
+) {
     let clock = p.lay(
         &[(
             &v.clock.time,
-            TextStyle::new(Face::SerifDisplay, 46.0, t.text)
+            TextStyle::new(Face::SerifDisplay, 52.0 * s, t.text)
                 .tracking(-0.03)
                 .line_height(1.0),
         )],
@@ -2177,14 +2599,17 @@ fn draw_clock_slot(p: &mut Painter, v: &login::View, t: &SlotTheme, x: f32, y: f
         true,
     );
     p.put(&clock, x + (w - clock.width).max(0.0), y);
-    let mut cy = y + clock.height + 4.0;
+    let mut cy = y + clock.height + 4.0 * s;
     let date = p.lay(
-        &[(&v.clock.date, TextStyle::new(Face::Sans, 13.0, t.text_secondary))],
+        &[(
+            &v.clock.date,
+            TextStyle::new(Face::Sans, 14.0 * s, t.text_secondary),
+        )],
         Some(w),
         true,
     );
     p.put(&date, x + (w - date.width).max(0.0), cy);
-    cy += date.height + 3.0;
+    cy += date.height + 4.0 * s;
     let mut host = v.state.hostname.to_uppercase();
     if let Some(root) = &v.state.root {
         if !host.is_empty() {
@@ -2194,32 +2619,117 @@ fn draw_clock_slot(p: &mut Painter, v: &login::View, t: &SlotTheme, x: f32, y: f
         host.push_str(root);
     }
     let host_l = p.lay(
-        &[(&host, TextStyle::new(Face::Sans, 11.0, t.text_muted).tracking(0.12))],
+        &[(
+            &host,
+            TextStyle::new(Face::Sans, 11.0 * s, t.text_muted).tracking(0.14),
+        )],
         Some(w),
         true,
     );
     p.put(&host_l, x + (w - host_l.width).max(0.0), cy);
 }
 
-fn draw_users_slot(p: &mut Painter, v: &login::View, t: &SlotTheme, x: f32, y: f32, w: f32, h: f32) {
-    let label_style = TextStyle::new(Face::Sans, 11.0, t.text_muted).tracking(0.14);
+#[allow(clippy::too_many_arguments)]
+fn draw_users_slot(
+    p: &mut Painter,
+    v: &login::View,
+    t: &SlotTheme,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    s: f32,
+) {
+    let label_style = TextStyle::new(Face::Sans, 11.0 * s, t.text_muted).tracking(0.14);
     let label_h = p.line_height(&label_style);
     p.text("WHO IS LOGGING IN", label_style, x, y);
-    let mut ry = y + label_h + 12.0;
-    let row_h = 56.0_f32.min(((h - (label_h + 12.0)) / 2.0).max(40.0));
-    p.rule_h(x, ry, w, 1.0, t.rule);
-    ry += 1.0;
+    let list_top = y + label_h + 18.0 * s;
+    p.rule_h(x, list_top, w, 1.0, t.rule);
+
+    if v.form.screen(v.state) == Screen::NoUsers {
+        let mut ny = list_top + 1.0 + 22.0 * s;
+        let title = p.lay(
+            &[(
+                "No account on this computer is listed here.",
+                TextStyle::new(Face::Serif, 27.0 * s, t.text)
+                    .tracking(-0.01)
+                    .line_height(1.15),
+            )],
+            Some(w),
+            false,
+        );
+        p.put(&title, x, ny);
+        ny += title.height + 14.0 * s;
+        let body = p.lay(
+            &[(
+                "Accounts are made during installation. An administrator can add one from a text console.",
+                TextStyle::new(Face::Sans, 15.0 * s, t.text_secondary).line_height(1.5),
+            )],
+            Some(w),
+            false,
+        );
+        p.put(&body, x, ny);
+        ny += body.height + 14.0 * s;
+        let key_style = TextStyle::new(Face::Sans, 13.0 * s, t.text_secondary);
+        let mut kx = x;
+        let key_h = p.line_height(&key_style) + 8.0 * s;
+        for k in ["Ctrl", "Alt", "F2"] {
+            let kl = p.lay(&[(k, key_style)], None, false);
+            let kw = kl.width + 16.0 * s;
+            stroke_rrect(p, kx, ny, kw, key_h, t.radius.min(4.0), 1.0, t.rule);
+            p.put(&kl, kx + 8.0 * s, ny + (key_h - kl.height) / 2.0);
+            kx += kw + 8.0 * s;
+        }
+        let after = p.lay(&[("opens one.", TextStyle::new(Face::Sans, 15.0 * s, t.text_muted))], None, false);
+        p.put(&after, kx, ny + (key_h - after.height) / 2.0);
+        p.rule_h(x, ny + key_h + 22.0 * s, w, 1.0, t.rule);
+        return;
+    }
+
+    let mut ry = list_top + 1.0;
+    let total_rows = (v.state.users.len() + usize::from(v.state.guest_offered) + 1).max(1);
+    let room = (y + h - ry).max(40.0);
+    let row_h = (68.0 * s).min(room / total_rows.min(6) as f32).max(40.0);
+    let avatar = (40.0 * s).min(row_h - 14.0).max(28.0);
+    let num_w = 24.0 * s;
+    let gap1 = 16.0 * s;
+    let gap2 = 18.0 * s;
+    let av_x = x + num_w + gap1;
+    let name_x = av_x + avatar + gap2;
+    let max_fit = (room / row_h).floor().max(1.0) as usize;
+    let above_other = v.state.users.len() + usize::from(v.state.guest_offered);
+    let at = match &v.form.row {
+        Row::User(_) => v.form.chosen(v.state).map_or(0, |(i, _)| i),
+        Row::Guest => v.state.users.len(),
+        Row::Other => v.state.users.len() + 1,
+    };
+    let shown = login::window(above_other, max_fit.saturating_sub(1), at);
 
     for (i, user) in v.state.users.iter().enumerate() {
-        if ry + row_h > y + h + 1.0 {
-            break;
+        if !shown.contains(&i) {
+            continue;
         }
         let chosen = v.form.row == Row::User(user.name.clone());
-        let cy = ry + row_h / 2.0;
+        let cy = ry + (row_h - 1.0) / 2.0;
+        let num = format!("{:02}", i + 1);
+        let nl = p.lay(
+            &[(
+                &num,
+                TextStyle::new(
+                    Face::Sans,
+                    12.0 * s,
+                    if chosen { t.accent } else { t.text_muted },
+                )
+                .tabular(),
+            )],
+            None,
+            false,
+        );
+        p.put(&nl, x, cy - nl.height / 2.0);
         if chosen {
-            fill_rrect(p, x, cy - 17.0, 34.0, 34.0, t.radius.min(10.0), t.accent);
+            fill_rrect(p, av_x, cy - avatar / 2.0, avatar, avatar, t.radius.min(10.0), t.accent);
         } else {
-            stroke_rrect(p, x, cy - 17.0, 34.0, 34.0, t.radius.min(10.0), 1.0, t.rule);
+            stroke_rrect(p, av_x, cy - avatar / 2.0, avatar, avatar, t.radius.min(10.0), 1.0, t.rule);
         }
         let init: String = user
             .real_name
@@ -2230,25 +2740,43 @@ fn draw_users_slot(p: &mut Painter, v: &login::View, t: &SlotTheme, x: f32, y: f
         let il = p.lay(
             &[(
                 &init,
-                TextStyle::new(Face::Serif, 18.0, if chosen { t.accent_ink } else { t.text_secondary }),
+                TextStyle::new(
+                    Face::Serif,
+                    22.0 * s,
+                    if chosen { t.accent_ink } else { t.text_secondary },
+                ),
             )],
             None,
             false,
         );
-        p.put(&il, x + (34.0 - il.width) / 2.0, cy - il.height / 2.0);
-        let nl = p.lay(
+        p.put(&il, av_x + (avatar - il.width) / 2.0, cy - il.height / 2.0);
+        let mut name_room = (x + w - name_x).max(40.0);
+        if user.logged_in {
+            let tag = p.lay(
+                &[("LOGGED IN", TextStyle::new(Face::Sans, 11.0 * s, t.accent).tracking(0.14))],
+                None,
+                false,
+            );
+            let tx = x + w - tag.width;
+            p.put(&tag, tx, cy - tag.height / 2.0);
+            let dot = 7.0 * s;
+            fill_rrect(p, tx - 8.0 * s - dot, cy - dot / 2.0, dot, dot, t.radius.min(dot / 2.0), t.accent);
+            name_room -= tag.width + dot + 20.0 * s;
+        }
+        let ulabel = p.lay(
             &[(
                 &user.real_name,
-                TextStyle::new(Face::Serif, 22.0, if chosen { t.text } else { t.text_secondary }),
+                TextStyle::new(
+                    Face::Serif,
+                    27.0 * s,
+                    if chosen { t.text } else { t.text_secondary },
+                )
+                .tracking(-0.01),
             )],
-            Some((w - 56.0).max(40.0)),
+            Some(name_room.max(40.0)),
             true,
         );
-        p.put(&nl, x + 48.0, cy - nl.height / 2.0);
-        if user.logged_in {
-            let tag = p.lay(&[("IN", TextStyle::new(Face::Sans, 10.0, t.accent).tracking(0.1))], None, false);
-            p.put(&tag, x + w - tag.width - 4.0, cy - tag.height / 2.0);
-        }
+        p.put(&ulabel, name_x, cy - ulabel.height / 2.0);
         if chosen && v.form.focus == Focus::Users {
             stroke_rrect(p, x - 2.0, ry, w + 4.0, row_h - 1.0, t.radius.min(6.0), 1.0, t.accent);
         }
@@ -2257,44 +2785,85 @@ fn draw_users_slot(p: &mut Painter, v: &login::View, t: &SlotTheme, x: f32, y: f
         ry += row_h;
     }
 
-    if v.state.guest_offered && ry + row_h <= y + h + 1.0 {
+    if v.state.guest_offered && shown.contains(&v.state.users.len()) && ry + row_h <= y + h + 1.0 {
         let chosen = v.form.row == Row::Guest;
-        let cy = ry + row_h / 2.0;
+        let cy = ry + (row_h - 1.0) / 2.0;
+        let ic = (20.0 * s).min(avatar - 8.0);
         if chosen {
-            fill_rrect(p, x, cy - 17.0, 34.0, 34.0, t.radius.min(10.0), t.accent);
-            p.icon(&icons::USER_BOLD, x + 8.0, cy - 9.0, 18.0, t.accent_ink);
+            fill_rrect(p, av_x, cy - avatar / 2.0, avatar, avatar, t.radius.min(10.0), t.accent);
+            p.icon(&icons::USER_BOLD, av_x + (avatar - ic) / 2.0, cy - ic / 2.0, ic, t.accent_ink);
         } else {
-            stroke_rrect(p, x, cy - 17.0, 34.0, 34.0, t.radius.min(10.0), 1.0, t.rule);
-            p.icon(&icons::USER, x + 8.0, cy - 9.0, 18.0, t.text_secondary);
+            stroke_rrect(p, av_x, cy - avatar / 2.0, avatar, avatar, t.radius.min(10.0), 1.0, t.rule);
+            p.icon(&icons::USER, av_x + (avatar - ic) / 2.0, cy - ic / 2.0, ic, t.text_secondary);
         }
         let gl = p.lay(
-            &[("Guest", TextStyle::new(Face::Serif, 20.0, if chosen { t.text } else { t.text_secondary }))],
+            &[(
+                "Guest",
+                TextStyle::new(
+                    Face::Serif,
+                    27.0 * s,
+                    if chosen { t.text } else { t.text_secondary },
+                )
+                .tracking(-0.01),
+            )],
             None,
             false,
         );
-        p.put(&gl, x + 48.0, cy - gl.height / 2.0);
+        p.put(&gl, name_x, cy - gl.height / 2.0);
+        if guest_running(v.state) {
+            let tag = p.lay(
+                &[("LOGGED IN", TextStyle::new(Face::Sans, 11.0 * s, t.accent).tracking(0.14))],
+                None,
+                false,
+            );
+            let tx = x + w - tag.width;
+            p.put(&tag, tx, cy - tag.height / 2.0);
+            let dot = 7.0 * s;
+            fill_rrect(p, tx - 8.0 * s - dot, cy - dot / 2.0, dot, dot, t.radius.min(dot / 2.0), t.accent);
+        } else if !chosen && w >= 330.0 * s {
+            let note = p.lay(
+                &[("Nothing is kept after logout", TextStyle::new(Face::Sans, 13.0 * s, t.text_muted))],
+                Some((x + w - (name_x + gl.width + 12.0 * s)).max(40.0)),
+                true,
+            );
+            p.put(&note, x + w - note.width, cy - note.height / 2.0);
+        }
+        if chosen && v.form.focus == Focus::Users {
+            stroke_rrect(p, x - 2.0, ry, w + 4.0, row_h - 1.0, t.radius.min(6.0), 1.0, t.accent);
+        }
         p.rule_h(x, ry + row_h - 1.0, w, 1.0, t.rule);
         p.hit(x, ry, w, row_h, Target::Guest);
         ry += row_h;
     }
 
-    if ry + 36.0 <= y + h + 1.0 {
+    if ry + 32.0 <= y + h + 1.0 {
         let chosen = v.form.row == Row::Other;
         let rh = row_h.min(y + h - ry);
-        let cy = ry + rh / 2.0;
+        let cy = ry + (rh - 1.0) / 2.0;
+        let ic = (18.0 * s).min(avatar - 8.0);
         if chosen {
-            fill_rrect(p, x, cy - 17.0, 34.0, 34.0, t.radius.min(10.0), t.accent);
-            p.icon(&icons::PLUS_BOLD, x + 8.0, cy - 9.0, 18.0, t.accent_ink);
+            fill_rrect(p, av_x, cy - avatar / 2.0, avatar, avatar, t.radius.min(10.0), t.accent);
+            p.icon(&icons::PLUS_BOLD, av_x + (avatar - ic) / 2.0, cy - ic / 2.0, ic, t.accent_ink);
         } else {
-            stroke_rrect(p, x, cy - 17.0, 34.0, 34.0, t.radius.min(10.0), 1.0, t.rule);
-            p.icon(&icons::PLUS, x + 8.0, cy - 9.0, 18.0, t.text_muted);
+            stroke_dashed_rrect(p, av_x, cy - avatar / 2.0, avatar, avatar, t.radius.min(10.0), t.rule);
+            p.icon(&icons::PLUS, av_x + (avatar - ic) / 2.0, cy - ic / 2.0, ic, t.text_muted);
         }
         let ol = p.lay(
-            &[("Other user…", TextStyle::new(Face::Sans, 15.0, if chosen { t.text } else { t.text_secondary }))],
+            &[(
+                "Other user…",
+                TextStyle::new(
+                    Face::Sans,
+                    16.0 * s,
+                    if chosen { t.text } else { t.text_secondary },
+                ),
+            )],
             None,
             false,
         );
-        p.put(&ol, x + 48.0, cy - ol.height / 2.0);
+        p.put(&ol, name_x, cy - ol.height / 2.0);
+        if chosen && v.form.focus == Focus::Users {
+            stroke_rrect(p, x - 2.0, ry, w + 4.0, rh - 1.0, t.radius.min(6.0), 1.0, t.accent);
+        }
         p.rule_h(x, ry + rh - 1.0, w, 1.0, t.rule);
         p.hit(x, ry, w, rh, Target::OtherUser);
     }
@@ -2310,6 +2879,7 @@ fn draw_auth_slot(
     y: f32,
     w: f32,
     _h: f32,
+    s: f32,
 ) {
     let screen = v.form.screen(v.state);
     let first_name = v.form.chosen(v.state).map(|(_, u)| {
@@ -2319,21 +2889,27 @@ fn draw_auth_slot(
             .unwrap_or(&u.name)
             .to_string()
     });
-    let g_style = TextStyle::new(Face::SerifDisplay, 48.0, t.text)
-        .tracking(-0.025)
-        .line_height(1.0);
-    let title = match screen {
-        Screen::Guest => "Guest session.".to_string(),
-        Screen::Other => "Other user.".to_string(),
-        Screen::NoUsers => "Sign in.".to_string(),
-        Screen::Return | Screen::Login => match &first_name {
-            Some(_) => format!("{}, ", v.clock.greeting),
-            None => format!("{}.", v.clock.greeting),
-        },
+    let guest_back = screen == Screen::Guest && guest_running(v.state);
+    let g_size = match screen {
+        Screen::Other | Screen::NoUsers => 76.0 * s,
+        _ => 84.0 * s,
     };
-    let name_part = match screen {
-        Screen::Return | Screen::Login => first_name.as_ref().map(|n| format!("{n}.")),
-        _ => None,
+    let g_style = TextStyle::new(Face::SerifDisplay, g_size, t.text)
+        .tracking(-0.035)
+        .line_height(0.98);
+    let (title, name_part): (String, Option<String>) = match screen {
+        Screen::Guest if guest_back => ("Back to ".into(), Some("the guest session.".into())),
+        Screen::Guest => ("Log in as ".into(), Some("a guest.".into())),
+        Screen::Other => ("Log in as ".into(), Some("someone else.".into())),
+        Screen::NoUsers => ("Log in with ".into(), Some("a user name.".into())),
+        Screen::Return => {
+            let n = first_name.clone().unwrap_or_default();
+            ("Back to ".into(), Some(format!("{n}'s desktop.")))
+        }
+        Screen::Login => match &first_name {
+            Some(n) => (format!("{}, ", v.clock.greeting), Some(format!("{n}."))),
+            None => (format!("{}.", v.clock.greeting), None),
+        },
     };
     let mut spans: Vec<(&str, TextStyle)> = vec![(&title, g_style)];
     if let Some(n) = &name_part {
@@ -2341,14 +2917,14 @@ fn draw_auth_slot(
     }
     let greeting = p.lay(&spans, Some(w), false);
     p.put(&greeting, x, y);
-    let mut cy = y + greeting.height + 20.0;
+    let mut cy = y + greeting.height + 30.0 * s;
 
-    let field_w = w.min(520.0);
-    let field_h = 52.0;
+    let field_w = w.min(560.0 * s);
+    let field_h = 60.0 * s;
 
     if screen.has_user_name() {
-        let (_, lh) = p.text("User name", TextStyle::new(Face::Sans, 12.0, t.text_secondary), x, cy);
-        cy += lh + 6.0;
+        let (_, lh) = p.text("User name", TextStyle::new(Face::Sans, 12.0 * s, t.text_secondary), x, cy);
+        cy += lh + 10.0 * s;
         fill_rrect(p, x, cy, field_w, field_h, t.radius, t.surface_sunken);
         let border_c = if v.form.focus == Focus::UserName {
             t.accent
@@ -2356,139 +2932,326 @@ fn draw_auth_slot(
             t.rule
         };
         stroke_rrect(p, x, cy, field_w, field_h, t.radius, 1.0, border_c);
-        let ul = p.lay(&[(&v.form.user_name, TextStyle::new(Face::Sans, 18.0, t.text))], None, false);
-        p.put_clipped(&ul, x + 16.0, cy + (field_h - ul.height) / 2.0, (x + 2.0, cy + 2.0, field_w - 4.0, field_h - 4.0));
+        let ul = p.lay(&[(&v.form.user_name, TextStyle::new(Face::Sans, 20.0 * s, t.text))], None, false);
+        p.put_clipped(
+            &ul,
+            x + 20.0 * s,
+            cy + (field_h - ul.height) / 2.0,
+            (x + 2.0, cy + 2.0, field_w - 4.0, field_h - 4.0),
+        );
         if v.form.focus == Focus::UserName {
-            p.fill_rect(x + 16.0 + ul.width, cy + 12.0, 2.0, 28.0, t.text);
+            p.fill_rect(x + 20.0 * s + ul.width, cy + (field_h - 28.0 * s) / 2.0, 2.0, 28.0 * s, t.text);
         }
         p.hit(x, cy, field_w, field_h, Target::UserName);
-        cy += field_h + 14.0;
+        cy += field_h + 18.0 * s;
     }
 
     if screen.has_password() {
-        let (_, lh) = p.text("Password", TextStyle::new(Face::Sans, 12.0, t.text_secondary), x, cy);
-        cy += lh + 6.0;
+        let (_, lh) = p.text("Password", TextStyle::new(Face::Sans, 12.0 * s, t.text_secondary), x, cy);
+        cy += lh + 10.0 * s;
         let failed = matches!(v.form.notice, Some((MessageKind::Error, _)));
         fill_rrect(p, x, cy, field_w, field_h, t.radius, t.surface_sunken);
         let (bw, bc) = if failed {
             (2.0, t.bad)
         } else if v.form.focus == Focus::Password {
-            (1.5, t.accent)
+            (1.0, t.accent)
         } else {
             (1.0, t.rule)
         };
         stroke_rrect(p, x, cy, field_w, field_h, t.radius, bw, bc);
         let text_room = field_w - field_h;
         let count = v.form.password.chars().count();
-        let pstyle = TextStyle::new(Face::Sans, 20.0, t.text).tracking(0.18);
+        let pstyle = TextStyle::new(Face::Sans, 22.0 * s, t.text).tracking(0.2);
         let dots = if v.form.show_password {
             v.form.password.as_str().to_string()
         } else {
             "•".repeat(count)
         };
         let laid = p.lay(&[(&dots, pstyle)], None, false);
-        let shift = (laid.width - (text_room - 32.0)).max(0.0);
+        let pad_x = 20.0 * s;
+        let shift = (laid.width - (text_room - 2.0 * pad_x)).max(0.0);
         p.put_clipped(
             &laid,
-            x + 16.0 - shift,
+            x + pad_x - shift,
             cy + (field_h - laid.height) / 2.0,
             (x + 2.0, cy + 2.0, text_room - 4.0, field_h - 4.0),
         );
         if v.form.focus == Focus::Password {
-            p.fill_rect(x + 16.0 - shift + if count == 0 { 0.0 } else { laid.width }, cy + 12.0, 2.0, 28.0, t.text);
+            p.fill_rect(
+                x + pad_x - shift + if count == 0 { 0.0 } else { laid.width },
+                cy + (field_h - 28.0 * s) / 2.0,
+                2.0,
+                28.0 * s,
+                t.text,
+            );
         }
         p.hit(x, cy, text_room, field_h, Target::Password);
         let eye_x = x + text_room;
-        p.rule_v(eye_x, cy + 2.0, field_h - 4.0, 1.0, t.rule);
+        p.rule_v(eye_x, cy + bw, field_h - 2.0 * bw, 1.0, t.rule);
         let eye: &Icon = if v.form.show_password {
             &icons::EYE_OFF
         } else {
             &icons::EYE
         };
-        p.icon(eye, eye_x + (field_h - 20.0) / 2.0, cy + (field_h - 20.0) / 2.0, 20.0, t.text_secondary);
+        let eye_sz = 22.0 * s;
+        p.icon(
+            eye,
+            eye_x + (field_h - eye_sz) / 2.0,
+            cy + (field_h - eye_sz) / 2.0,
+            eye_sz,
+            t.text_secondary,
+        );
         p.hit(eye_x, cy, field_h, field_h, Target::ShowPassword);
-        cy += field_h + 10.0;
+        cy += field_h + 10.0 * s;
+    } else {
+        // Descriptive lines for Guest / Return screens.
+        let copy: Vec<(String, bool)> = match screen {
+            Screen::Guest if guest_back => vec![
+                ("A guest session is already running on this computer.".into(), false),
+                ("Nothing in it is kept after it ends.".into(), true),
+            ],
+            Screen::Guest => vec![
+                ("A guest gets an empty desktop and needs no password.".into(), false),
+                ("Nothing is kept after logout. Files, settings and browsing are removed.".into(), true),
+                ("A guest cannot change the system or see other people's files.".into(), false),
+            ],
+            _ => {
+                let first = first_name.clone().unwrap_or_default();
+                vec![
+                    (format!("{first} is already logged in on this computer."), false),
+                    (format!("{first}'s desktop asks for the password, not this screen."), true),
+                ]
+            }
+        };
+        for (text, bright) in copy {
+            let col = if bright { t.text } else { t.text_secondary };
+            let laid = p.lay(
+                &[(&text, TextStyle::new(Face::Sans, 18.0 * s, col).line_height(1.5))],
+                Some(w.min(620.0 * s)),
+                false,
+            );
+            p.put(&laid, x, cy);
+            cy += laid.height + 10.0 * s;
+        }
+        let target_user = if guest_back {
+            Some("guest".to_string())
+        } else {
+            v.form.chosen(v.state).map(|(_, u)| u.name.clone())
+        };
+        if let Some(running) = target_user.as_deref().and_then(|u| running_summary(v, u)) {
+            let lbl = p.lay(&[("Session", TextStyle::new(Face::Sans, 15.0 * s, t.text_muted))], None, false);
+            let val = p.lay(&[(&running, TextStyle::new(Face::Sans, 15.0 * s, t.text_secondary))], None, false);
+            p.put(&lbl, x, cy);
+            p.put(&val, x + lbl.width + 10.0 * s, cy);
+            cy += lbl.height.max(val.height) + 10.0 * s;
+        }
     }
 
-    // Notices & Caps Lock
+    // Notices, Caps Lock, or layout hint
+    let mut drew_line = false;
     if let Some((kind, text)) = &v.form.notice {
-        let col = match kind {
-            MessageKind::Error => t.bad,
-            MessageKind::Success => t.ok,
-            MessageKind::Info => t.text_secondary,
+        let (col, ic) = match kind {
+            MessageKind::Error => (t.bad, Some(&icons::ALERT)),
+            MessageKind::Success => (t.ok, Some(&icons::CHECK)),
+            MessageKind::Info => (t.text_secondary, None),
         };
-        let nl = p.lay(&[(text, TextStyle::new(Face::Sans, 14.0, col))], Some(field_w), false);
-        p.put(&nl, x, cy);
-        cy += nl.height + 8.0;
+        let indent = if let Some(icon) = ic {
+            p.icon(icon, x, cy + 1.0, 18.0 * s, col);
+            26.0 * s
+        } else {
+            0.0
+        };
+        let nl = p.lay(
+            &[(text, TextStyle::new(Face::Sans, 15.0 * s, col))],
+            Some((field_w - indent).max(60.0)),
+            false,
+        );
+        p.put(&nl, x + indent, cy);
+        cy += nl.height + 8.0 * s;
+        drew_line = true;
     }
-    if v.form.caps_lock {
-        let cl = p.lay(&[("Caps Lock is on.", TextStyle::new(Face::Sans, 13.0, t.warn))], None, false);
-        p.put(&cl, x, cy);
-        cy += cl.height + 8.0;
+    if v.form.caps_lock && screen.has_password() {
+        p.icon(&icons::CAPS, x, cy + 1.0, 18.0 * s, t.warn);
+        let cl = p.lay(&[("Caps Lock is on.", TextStyle::new(Face::Sans, 15.0 * s, t.warn))], None, false);
+        p.put(&cl, x + 26.0 * s, cy);
+        cy += cl.height + 8.0 * s;
+        drew_line = true;
+    }
+    if !drew_line && screen == Screen::Login {
+        let layout_label = v
+            .state
+            .layouts
+            .iter()
+            .find(|l| l.name == v.state.current_layout)
+            .map(|l| l.label.as_str())
+            .unwrap_or(&v.state.current_layout);
+        let hint = format!("Typed with the {layout_label} layout.");
+        let hl = p.lay(&[(&hint, TextStyle::new(Face::Sans, 13.0 * s, t.text_muted))], Some(field_w), false);
+        p.put(&hl, x, cy);
+        cy += hl.height + 8.0 * s;
     }
 
     // Action button
-    cy += 8.0;
+    cy += 22.0 * s;
     let btn_label = match screen {
-        Screen::Return => "RETURN",
-        Screen::Guest if guest_running(v.state) => "RETURN TO GUEST",
-        Screen::Guest => "START GUEST",
-        _ => "LOG IN",
+        Screen::Return => format!("RETURN TO {}'S DESKTOP", first_name.unwrap_or_default().to_uppercase()),
+        Screen::Guest if guest_back => "RETURN TO THE GUEST SESSION".to_string(),
+        Screen::Guest => "START GUEST SESSION".to_string(),
+        _ => "LOG IN".to_string(),
     };
     let btn_text = p.lay(
-        &[(btn_label, TextStyle::new(Face::Sans, 13.0, t.on_action).weight(600).tracking(0.1))],
+        &[(
+            &btn_label,
+            TextStyle::new(Face::Sans, 13.0 * s, t.on_action)
+                .weight(600)
+                .tracking(0.1),
+        )],
         None,
         false,
     );
-    let btn_w = btn_text.width + 56.0;
-    let btn_h = 46.0;
+    let pad = 34.0 * s;
+    let btn_w = btn_text.width + 2.0 * pad;
+    let btn_h = 52.0 * s;
     fill_rrect(p, x, cy, btn_w, btn_h, t.radius, t.action);
-    p.put(&btn_text, x + 28.0, cy + (btn_h - btn_text.height) / 2.0);
+    p.put(&btn_text, x + pad, cy + (btn_h - btn_text.height) / 2.0);
     if v.form.focus == Focus::LogIn {
-        stroke_rrect(p, x - 3.0, cy - 3.0, btn_w + 6.0, btn_h + 6.0, t.radius + 2.0, 1.5, t.text);
+        stroke_rrect(p, x - 4.0, cy - 4.0, btn_w + 8.0, btn_h + 8.0, t.radius + 2.0, 1.0, t.text);
     }
     p.hit(x, cy, btn_w, btn_h, Target::LogIn);
 
+    if guest_back {
+        let end_y = cy + btn_h + 22.0 * s;
+        let end_l = p.lay(
+            &[("End the guest session", TextStyle::new(Face::Sans, 15.0 * s, t.text_secondary))],
+            None,
+            false,
+        );
+        p.put(&end_l, x, end_y);
+        p.rule_h(x, end_y + end_l.height + 2.0, end_l.width, 1.0, t.rule);
+        if v.form.focus == Focus::EndGuest {
+            stroke_rrect(p, x - 8.0, end_y - 6.0, end_l.width + 16.0, end_l.height + 14.0, t.radius.min(6.0), 1.0, t.accent);
+        }
+        p.hit(x, end_y - 6.0, end_l.width, end_l.height + 14.0, Target::EndGuest);
+    }
+
     // Inline fallback session picker if the page omitted `<ap-slot name="session">`.
     if !page.has_session_slot && v.form.picker(v.state) {
-        draw_session_slot(p, v, t, x + btn_w + 18.0, cy + 3.0, (w - btn_w - 18.0).max(120.0), 40.0);
+        draw_session_slot(
+            p,
+            v,
+            t,
+            x + btn_w + 24.0 * s,
+            cy + (btn_h - 40.0 * s) / 2.0,
+            (w - btn_w - 24.0 * s).max(120.0),
+            40.0 * s,
+            s,
+        );
     }
 }
 
-fn draw_session_slot(p: &mut Painter, v: &login::View, t: &SlotTheme, x: f32, y: f32, w: f32, h: f32) {
+fn running_summary(v: &login::View, user: &str) -> Option<String> {
+    let session: &RunningSession = v
+        .state
+        .running
+        .iter()
+        .filter(|s| s.user == user)
+        .max_by_key(|s| s.since.unwrap_or(0))?;
+    let since = session
+        .since
+        .and_then(|ts| Local.timestamp_opt(ts, 0).single())
+        .map(|at| {
+            let time = if v.state.clock_24h {
+                at.format("%H:%M").to_string()
+            } else {
+                at.format("%-I:%M %p").to_string()
+            };
+            let today = v.clock.now.date_naive();
+            let day = at.date_naive();
+            if day == today {
+                time
+            } else if today.pred_opt() == Some(day) {
+                format!("yesterday {time}")
+            } else {
+                format!("{} {} {time}", day.day(), at.format("%b"))
+            }
+        });
+    match (session.name.trim(), since) {
+        ("", None) => None,
+        ("", Some(s)) => Some(format!("Running since {s}")),
+        (n, None) => Some(n.to_string()),
+        (n, Some(s)) => Some(format!("{n}, running since {s}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_session_slot(
+    p: &mut Painter,
+    v: &login::View,
+    t: &SlotTheme,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    s: f32,
+) {
+    if !v.form.picker(v.state) {
+        return;
+    }
     let Some(session) = v
         .form
         .session
         .as_ref()
-        .and_then(|id| v.state.sessions.iter().find(|s| &s.id == id))
+        .and_then(|id| v.state.sessions.iter().find(|ses| &ses.id == id))
         .or_else(|| v.state.sessions.first())
     else {
         return;
     };
     let cy = y + h / 2.0;
-    let label = p.lay(&[("Session", TextStyle::new(Face::Sans, 13.0, t.text_muted))], None, false);
+    let label = p.lay(
+        &[("Session", TextStyle::new(Face::Sans, 15.0 * s, t.text_muted))],
+        None,
+        false,
+    );
     p.put(&label, x, cy - label.height / 2.0);
-    let name_x = x + label.width + 8.0;
+    let name_x = x + label.width + 10.0 * s;
     let name = p.lay(
-        &[(&session.name, TextStyle::new(Face::Sans, 14.0, t.text))],
-        Some((w - label.width - 28.0).max(40.0)),
+        &[(&session.name, TextStyle::new(Face::Sans, 15.0 * s, t.text))],
+        Some((w - label.width - 34.0 * s).max(40.0)),
         true,
     );
     p.put(&name, name_x, cy - name.height / 2.0);
-    p.rule_h(name_x, cy + name.height / 2.0 + 1.0, name.width, 1.0, t.rule);
+    p.rule_h(
+        name_x,
+        cy + name.height / 2.0 + 2.0,
+        name.width,
+        1.0,
+        if v.form.menu.is_some() { t.accent } else { t.rule },
+    );
     let chev = if v.form.menu.is_some() {
         &icons::CHEVRON_UP
     } else {
         &icons::CHEVRON_DOWN
     };
-    p.icon(chev, name_x + name.width + 6.0, cy - 7.0, 14.0, t.text_secondary);
+    let csz = 14.0 * s;
+    p.icon(chev, name_x + name.width + 10.0 * s, cy - csz / 2.0, csz, t.text_secondary);
+    let hit_w = (name_x + name.width + 10.0 * s + csz - x).min(w);
     if v.form.focus == Focus::Session {
-        stroke_rrect(p, x - 4.0, y + 2.0, w + 4.0, h - 4.0, t.radius.min(8.0), 1.0, t.accent);
+        stroke_rrect(p, x - 6.0, y + 2.0, hit_w + 12.0, h - 4.0, t.radius.min(8.0), 1.0, t.accent);
     }
-    p.hit(x, y, w, h, Target::Session);
+    p.hit(x, y, hit_w, h, Target::Session);
 }
 
-fn draw_power_slot(p: &mut Painter, v: &login::View, t: &SlotTheme, x: f32, y: f32, w: f32, h: f32) {
+#[allow(clippy::too_many_arguments)]
+fn draw_power_slot(
+    p: &mut Painter,
+    v: &login::View,
+    t: &SlotTheme,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    s: f32,
+) {
     let mut actions: Vec<(&Icon, &str, PowerAction)> = Vec::new();
     if v.state.power.sleep {
         actions.push((&icons::MOON, "Sleep", PowerAction::Sleep));
@@ -2499,119 +3262,211 @@ fn draw_power_slot(p: &mut Painter, v: &login::View, t: &SlotTheme, x: f32, y: f
     if v.state.power.shut_down {
         actions.push((&icons::POWER, "Shut down", PowerAction::ShutDown));
     }
-    let style = TextStyle::new(Face::Sans, 14.0, t.text_secondary);
+    let style = TextStyle::new(Face::Sans, 14.0 * s, t.text_secondary);
+    let ic = 20.0 * s;
+    let gap = 34.0 * s;
     let widths: Vec<f32> = actions
         .iter()
-        .map(|(_, label, _)| 26.0 + p.lay(&[(label, style)], None, false).width)
+        .map(|(_, label, _)| ic + 10.0 * s + p.lay(&[(label, style)], None, false).width)
         .collect();
-    let total: f32 = widths.iter().sum::<f32>() + 24.0 * widths.len().saturating_sub(1) as f32;
+    let total: f32 = widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
     let mut ax = x + (w - total).max(0.0);
     let cy = y + h / 2.0;
     for ((icon, label, action), bw) in actions.into_iter().zip(widths) {
-        p.icon(icon, ax, cy - 9.0, 18.0, style.color);
+        p.icon(icon, ax, cy - ic / 2.0, ic, style.color);
         let laid = p.lay(&[(label, style)], None, false);
-        p.put(&laid, ax + 24.0, cy - laid.height / 2.0);
+        p.put(&laid, ax + ic + 10.0 * s, cy - laid.height / 2.0);
         if v.form.focus == Focus::Power(action) {
-            stroke_rrect(p, ax - 6.0, cy - 18.0, bw + 12.0, 36.0, t.radius.min(8.0), 1.0, t.accent);
+            stroke_rrect(p, ax - 8.0, cy - 20.0 * s, bw + 16.0, 40.0 * s, t.radius.min(8.0), 1.0, t.accent);
         }
         p.hit(ax - 4.0, y, bw + 8.0, h, Target::Power(action));
-        ax += bw + 24.0;
+        ax += bw + gap;
     }
 }
 
-fn draw_layout_slot(p: &mut Painter, v: &login::View, t: &SlotTheme, x: f32, y: f32, w: f32, h: f32) {
-    let label = v
-        .state
-        .layouts
-        .iter()
-        .find(|l| l.name == v.state.current_layout)
-        .map(|l| l.label.as_str())
-        .unwrap_or(&v.state.current_layout);
+#[allow(clippy::too_many_arguments)]
+fn draw_layout_slot(
+    p: &mut Painter,
+    v: &login::View,
+    t: &SlotTheme,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    s: f32,
+) {
+    let style = TextStyle::new(Face::Sans, 14.0 * s, t.text_secondary);
+    let ic = 20.0 * s;
     let cy = y + h / 2.0;
-    p.icon(&icons::KEYBOARD, x, cy - 9.0, 18.0, t.text_secondary);
-    let laid = p.lay(&[(label, TextStyle::new(Face::Sans, 14.0, t.text_secondary))], Some((w - 26.0).max(40.0)), true);
-    p.put(&laid, x + 26.0, cy - laid.height / 2.0);
+    p.icon(&icons::KEYBOARD, x, cy - ic / 2.0, ic, t.text_secondary);
+    let mut at = x + ic + 10.0 * s;
+    if v.state.layouts.len() < 2 {
+        let label = v
+            .state
+            .layouts
+            .iter()
+            .find(|l| l.name == v.state.current_layout)
+            .map(|l| l.label.as_str())
+            .unwrap_or(&v.state.current_layout);
+        let laid = p.lay(&[(label, style)], Some((x + w - at).max(40.0)), true);
+        p.put(&laid, at, cy - laid.height / 2.0);
+        at += laid.width;
+    } else {
+        for (i, layout) in v.state.layouts.iter().enumerate() {
+            let current = layout.name == v.state.current_layout;
+            let color = if current { t.text } else { t.text_muted };
+            let laid = p.lay(&[(&layout.label, style.with_color(color))], None, false);
+            if current {
+                let top = cy - (laid.height + 3.0) / 2.0;
+                p.put(&laid, at, top);
+                p.rule_h(at, top + laid.height + 2.0, laid.width, 1.0, t.accent);
+            } else {
+                p.put(&laid, at, cy - laid.height / 2.0);
+            }
+            at += laid.width;
+            if i + 1 < v.state.layouts.len() {
+                at += 10.0 * s;
+            }
+        }
+    }
+    let hw = (at - x).max(w);
     if v.form.focus == Focus::Layout {
-        stroke_rrect(p, x - 4.0, y + 2.0, w + 4.0, h - 4.0, t.radius.min(8.0), 1.0, t.accent);
+        stroke_rrect(p, x - 6.0, y + 2.0, hw + 12.0, h - 4.0, t.radius.min(8.0), 1.0, t.accent);
     }
-    p.hit(x, y, w, h, Target::Layout);
+    p.hit(x, y, hw, h, Target::Layout);
 }
 
-fn draw_osk_slot(p: &mut Painter, t: &SlotTheme, x: f32, y: f32, w: f32, h: f32) {
+fn draw_osk_slot(p: &mut Painter, t: &SlotTheme, x: f32, y: f32, w: f32, h: f32, s: f32) {
+    let ic = 20.0 * s;
     let cy = y + h / 2.0;
-    p.icon(&icons::HAND, x, cy - 9.0, 18.0, t.text_secondary);
-    let laid = p.lay(&[("Keyboard", TextStyle::new(Face::Sans, 14.0, t.text_secondary))], None, false);
-    p.put(&laid, x + 26.0, cy - laid.height / 2.0);
-    p.hit(x, y, w.max(26.0 + laid.width), h, Target::OnScreenKeyboard);
+    p.icon(&icons::HAND, x, cy - ic / 2.0, ic, t.text_secondary);
+    let laid = p.lay(
+        &[(
+            "On-screen keyboard",
+            TextStyle::new(Face::Sans, 14.0 * s, t.text_secondary),
+        )],
+        Some((w - ic - 10.0 * s).max(60.0)),
+        true,
+    );
+    p.put(&laid, x + ic + 10.0 * s, cy - laid.height / 2.0);
+    p.hit(x, y, w.max(ic + 10.0 * s + laid.width), h, Target::OnScreenKeyboard);
 }
 
 fn draw_omitted_safety_bar(
     p: &mut Painter,
     v: &login::View,
-    _vw: f32,
+    t: &SlotTheme,
+    vw: f32,
     vh: f32,
     show_layout: bool,
     show_osk: bool,
 ) {
-    let pal = p.palette();
-    let t = SlotTheme {
-        surface: pal.surface_raised,
-        surface_sunken: pal.surface_sunken,
-        surface_raised: pal.surface_raised,
-        text: pal.text,
-        text_secondary: pal.text_secondary,
-        text_muted: pal.text_muted,
-        accent: pal.accent,
-        accent_ink: pal.accent_ink,
-        action: pal.action,
-        on_action: pal.on_action,
-        rule: pal.rule,
-        bad: pal.bad,
-        ok: pal.ok,
-        warn: pal.warn,
-        radius: 6.0,
-    };
+    let s = slot_scale(vw, vh);
     let mut x = 16.0;
-    let y = vh - 44.0;
+    let y = vh - 44.0 * s;
     if show_layout {
-        draw_layout_slot(p, v, &t, x, y, 150.0, 32.0);
-        x += 160.0;
+        draw_layout_slot(p, v, t, x, y, 160.0 * s, 32.0 * s, s);
+        x += 172.0 * s;
     }
     if show_osk {
-        draw_osk_slot(p, &t, x, y, 120.0, 32.0);
+        draw_osk_slot(p, t, x, y, 180.0 * s, 32.0 * s, s);
     }
 }
 
-fn draw_session_menu_overlay(p: &mut Painter, v: &login::View, vw: f32, vh: f32) {
+fn draw_session_menu_overlay(
+    p: &mut Painter,
+    v: &login::View,
+    t: &SlotTheme,
+    anchor: Option<(f32, f32, f32, f32)>,
+    vw: f32,
+    vh: f32,
+) {
     let Some(highlight) = v.form.menu else {
         return;
     };
-    let pal = p.palette();
-    let w = 280.0_f32;
-    let row_h = 46.0_f32;
-    let h = 42.0 + v.state.sessions.len() as f32 * row_h;
-    let x = (vw - w) / 2.0;
-    let y = (vh - h) / 2.0;
-    fill_rrect(p, x, y, w, h, 8.0, pal.surface_raised);
-    stroke_rrect(p, x, y, w, h, 8.0, 1.0, pal.rule);
+    let s = slot_scale(vw, vh);
+    let w = 300.0 * s;
+    let row_h = 50.0 * s;
+    let head_style = TextStyle::new(Face::Sans, 11.0 * s, t.text_muted).tracking(0.14);
+    let head_h = 12.0 * s + p.line_height(&head_style) + 10.0 * s + 1.0;
+    let h = 1.0 + head_h + v.state.sessions.len() as f32 * row_h + 1.0;
+
+    let (mut x, mut y) = match anchor {
+        Some((ax, ay, aw, ah)) => {
+            let right = ax + aw + 16.0;
+            let x = if right + w <= vw - 16.0 {
+                right
+            } else {
+                ax.min(vw - w - 16.0)
+            };
+            let y = if ay + ah + 8.0 + h <= vh - 16.0 {
+                ay + ah + 8.0
+            } else {
+                ay - h - 8.0
+            };
+            (x, y)
+        }
+        None => ((vw - w) / 2.0, (vh - h) / 2.0),
+    };
+    x = x.clamp(16.0, (vw - w - 16.0).max(16.0));
+    y = y.clamp(16.0, (vh - h - 16.0).max(16.0));
+
+    let r = t.radius.min(12.0);
+    fill_rrect(p, x, y, w, h, r, t.surface_raised);
+    stroke_rrect(p, x, y, w, h, r, 1.0, t.rule);
     p.hit(x, y, w, h, Target::Menu);
-    p.text("INSTALLED DESKTOPS", TextStyle::new(Face::Sans, 11.0, pal.text_muted).tracking(0.14), x + 16.0, y + 14.0);
-    p.rule_h(x, y + 38.0, w, 1.0, pal.rule);
-    let mut ry = y + 40.0;
+    p.text("INSTALLED DESKTOPS", head_style, x + 18.0 * s, y + 12.0 * s);
+    p.rule_h(x + 1.0, y + 1.0 + head_h - 1.0, w - 2.0, 1.0, t.rule);
+    let mut ry = y + 1.0 + head_h;
     for (i, session) in v.state.sessions.iter().enumerate() {
         let current = v.form.session.as_deref() == Some(session.id.as_str());
-        if i == highlight {
-            p.fill_rect(x + 1.0, ry, w - 2.0, row_h, pal.accent);
+        let lifted = i == highlight;
+        if lifted {
+            p.fill_rect(x + 1.0, ry, w - 2.0, row_h, t.accent);
         }
-        let col = if i == highlight { pal.accent_ink } else { pal.text };
-        let laid = p.lay(&[(&session.name, TextStyle::new(Face::Sans, 15.0, col))], Some(w - 50.0), true);
-        p.put(&laid, x + 16.0, ry + (row_h - laid.height) / 2.0);
+        let col = if lifted {
+            t.accent_ink
+        } else if current {
+            t.text
+        } else {
+            t.text_secondary
+        };
+        let laid = p.lay(
+            &[(&session.name, TextStyle::new(Face::Sans, 16.0 * s, col))],
+            Some((w - 58.0 * s).max(40.0)),
+            true,
+        );
+        p.put(&laid, x + 18.0 * s, ry + (row_h - laid.height) / 2.0);
         if current {
-            p.icon(&icons::CHECK, x + w - 32.0, ry + (row_h - 16.0) / 2.0, 16.0, col);
+            let ic = 18.0 * s;
+            let check_col = if lifted { t.accent_ink } else { t.accent };
+            p.icon(&icons::CHECK, x + w - 18.0 * s - ic, ry + (row_h - ic) / 2.0, ic, check_col);
         }
-        p.hit(x, ry, w, row_h, Target::SessionOption(i));
+        p.hit(x + 1.0, ry, w - 2.0, row_h, Target::SessionOption(i));
         ry += row_h;
     }
+}
+
+fn parse_side_border(
+    cs: &ComputedStyle,
+    prop: &str,
+    fs: f32,
+    vw: f32,
+    vh: f32,
+) -> Option<(f32, bool, Rgba)> {
+    let raw = cs.get_resolved(prop)?;
+    let lower = raw.to_ascii_lowercase();
+    if lower.trim() == "none" || lower.trim() == "0" {
+        return Some((0.0, false, Rgba::TRANSPARENT));
+    }
+    let toks = split_css_tokens(&raw);
+    let bw = toks.iter().find_map(|t| parse_length_px(t, fs, vw, vh))?;
+    let dashed = lower.contains("dashed");
+    let color = toks
+        .iter()
+        .find_map(|t| parse_color(t))
+        .unwrap_or(Rgba::rgb(255, 255, 255));
+    Some((bw, dashed, color))
 }
 
 // ---------------------------------------------------------------------------

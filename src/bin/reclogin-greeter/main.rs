@@ -163,9 +163,11 @@ struct PageStore {
     brand_dir: PathBuf,
     user_pages_dir: Option<PathBuf>,
     system_page: Option<LoadedPage>,
+    /// Shipped default Agent Page loaded from `<brand_dir>/page/`.
+    default_page: Option<LoadedPage>,
     /// Cached per-user Agent Pages (None means checked and missing/invalid).
     user_cache: std::collections::BTreeMap<String, Option<LoadedPage>>,
-    /// Toggled via F1 rescue hotkey.
+    /// Toggled via F1 rescue hotkey (or draw error) to fall back to built-in Rust screens.
     fallback_only: bool,
 }
 
@@ -183,15 +185,34 @@ impl PageStore {
                 }
                 Ok(None) => None,
                 Err(e) => {
-                    log(WHO, format_args!("{e:#}; using built-in login screen"));
+                    log(WHO, format_args!("{e:#}; falling back to default Agent Page"));
                     None
                 }
             }
         });
+        let default_dir = page::default_page_dir(&brand_dir);
+        let default_page = match page::load_and_validate_dir(&default_dir, &brand_dir) {
+            Ok(Some(p)) => {
+                log(
+                    WHO,
+                    format_args!("loaded default Agent Page from {}", default_dir.display()),
+                );
+                Some(p)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                log(
+                    WHO,
+                    format_args!("{e:#}; using built-in login screen"),
+                );
+                None
+            }
+        };
         Self {
             brand_dir,
             user_pages_dir,
             system_page,
+            default_page,
             user_cache: std::collections::BTreeMap::new(),
             fallback_only: false,
         }
@@ -222,7 +243,7 @@ impl PageStore {
                 return Some(p);
             }
         }
-        self.system_page.as_ref()
+        self.system_page.as_ref().or(self.default_page.as_ref())
     }
 }
 

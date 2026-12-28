@@ -79,9 +79,9 @@ struct Target {
     framebuffer: framebuffer::Handle,
 }
 
-/// What a secondary screen shows: the brand's name and the size it was
-/// drawn at.
-pub type Drawn = (String, u32, u32);
+/// What a secondary screen shows: the brand's name, the size it was drawn
+/// at, and the active Agent Page fingerprint (`""` for the built-in fallback).
+pub type Drawn = (String, u32, u32, String);
 
 struct Output {
     connector: connector::Handle,

@@ -22,6 +22,12 @@ use super::spec::{MAX_IMAGE_BYTES, MAX_VERSIONS_KEPT, PREVIEW_TTL_SECS, STANDARD
 pub const SYSTEM_PAGE_DIR: &str = "/var/lib/reclogin/page";
 pub const USER_PAGES_DIR: &str = "/var/lib/reclogin/pages";
 
+/// Path to the shipped default Agent Page inside a brand directory
+/// (e.g. `/usr/share/reclogin/page`).
+pub fn default_page_dir(brand_dir: &Path) -> PathBuf {
+    brand_dir.join("page")
+}
+
 /// Where a login page applies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

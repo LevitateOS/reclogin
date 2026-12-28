@@ -114,26 +114,26 @@ pub fn draw(p: &mut Painter, v: &View, action: PowerAction) {
     }
     y += 30.0;
 
-    p.fill_rect(FORM_X, y, confirm_w, 52.0, pal.action);
+    p.fill_box(FORM_X, y, confirm_w, 52.0, pal.action);
     p.put(
         &confirm_laid,
         FORM_X + 34.0,
         y + (52.0 - confirm_laid.height) / 2.0,
     );
     if v.form.focus == Focus::Confirm {
-        p.border(FORM_X - 4.0, y - 4.0, confirm_w + 8.0, 60.0, 1.0, pal.text);
+        p.border_box(FORM_X - 4.0, y - 4.0, confirm_w + 8.0, 60.0, 1.0, pal.text);
     }
     p.hit(FORM_X, y, confirm_w, 52.0, Target::Confirm);
 
     let cancel_x = FORM_X + confirm_w + 28.0;
-    p.border(cancel_x, y, cancel_w, 52.0, 1.0, pal.accent);
+    p.border_box(cancel_x, y, cancel_w, 52.0, 1.0, pal.accent);
     p.put(
         &cancel_laid,
         cancel_x + 1.0 + 28.0,
         y + (52.0 - cancel_laid.height) / 2.0,
     );
     if v.form.focus == Focus::Cancel {
-        p.border(cancel_x - 4.0, y - 4.0, cancel_w + 8.0, 60.0, 1.0, pal.text);
+        p.border_box(cancel_x - 4.0, y - 4.0, cancel_w + 8.0, 60.0, 1.0, pal.text);
     }
     p.hit(cancel_x, y, cancel_w, 52.0, Target::Cancel);
 
