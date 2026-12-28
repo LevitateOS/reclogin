@@ -36,20 +36,22 @@
 //! a session id `reclogind` took from an earlier report.
 
 use std::collections::HashMap;
+use std::future::poll_fn;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::pin::Pin;
 use std::process::ExitCode;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use futures_core::Stream;
 use reclogin::log;
 use reclogin::protocol::{Power, PowerAction};
 use reclogin::wire::Channel;
-use zbus::blocking::{Connection, MessageIterator, Proxy};
 use zbus::message::Type;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
-use zbus::MatchRule;
+use zbus::{block_on, Connection, DBusError, MatchRule, MessageStream, OwnedObjectPath};
+use zbus::{OwnedVariant, Proxy};
 
 use crate::logind::{FromHelper, SeatSession, ToHelper, View, SOCKET_FD};
 
@@ -103,10 +105,15 @@ fn connect() -> zbus::Result<Connection> {
     connect_with(CALL_TIMEOUT)
 }
 
+// zbus is async only. Each operation is its own `block_on`, never the loop as
+// a whole: between them zbus keeps reading the connection on a thread of its
+// own, which it cannot while this thread sits in `block_on` waiting in `poll`.
 fn connect_with(timeout: Duration) -> zbus::Result<Connection> {
-    zbus::blocking::connection::Builder::address(BUS_ADDRESS)?
-        .method_timeout(timeout)
-        .build()
+    block_on(
+        zbus::connection::Builder::address(BUS_ADDRESS)
+            .method_timeout(timeout)
+            .build(),
+    )
 }
 
 /// `reclogind --end-user UID`: one call, `TerminateUser(u)`, on the system
@@ -123,8 +130,12 @@ pub fn end_user() -> ExitCode {
         log(WHO, "--end-user needs a user number");
         return ExitCode::from(2);
     };
-    let call = connect_with(END_USER_TIMEOUT)
-        .and_then(|connection| manager(&connection)?.call::<_, _, ()>("TerminateUser", &(uid,)));
+    let call = connect_with(END_USER_TIMEOUT).and_then(|connection| {
+        block_on(async {
+            let manager = manager(&connection).await?;
+            manager.call::<_, _, ()>("TerminateUser", &(uid,)).await
+        })
+    });
     match call {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -165,7 +176,7 @@ impl Link {
         if let Some(bus) = self.bus.take() {
             // Shared by the signal thread's clone: closing it ends that
             // thread's wait as well.
-            let _ = bus.connection.close();
+            let _ = block_on(bus.connection.close());
             if let Some(watch) = bus.watch {
                 self.closing = Some((watch, Instant::now()));
                 self.said_thread_lingers = false;
@@ -283,7 +294,7 @@ fn serve(channel: &Channel) -> io::Result<()> {
             force = false;
             next_read = now + REREAD;
             last_read = Some(now);
-            let result = link.bus.as_ref().map(|bus| read(&bus.connection));
+            let result = link.bus.as_ref().map(|bus| block_on(read(&bus.connection)));
             let view = match result {
                 Some(Ok(view)) => {
                     link.service_answered();
@@ -381,13 +392,13 @@ fn serve(channel: &Channel) -> io::Result<()> {
                         }
                     }
                     ToHelper::Activate { request, id } => {
-                        let answer = act(&mut link, |c| activate(c, &id));
+                        let answer = act(&mut link, |c| block_on(activate(c, &id)));
                         channel.send(&done(request, answer), &[])?;
                         // What the call changed is read right away.
                         settle = Some(Instant::now());
                     }
                     ToHelper::Power { request, action } => {
-                        let answer = act(&mut link, |c| power(c, action));
+                        let answer = act(&mut link, |c| block_on(power(c, action)));
                         channel.send(&done(request, answer), &[])?;
                         settle = Some(Instant::now());
                     }
@@ -428,7 +439,7 @@ fn act(link: &mut Link, call: impl FnOnce(&Connection) -> zbus::Result<()>) -> R
         Ok(()) => Ok(()),
         Err(e) => {
             let text = reason(&e);
-            if !matches!(e, zbus::Error::MethodError(..)) {
+            if refusal(&e).is_none() {
                 log(WHO, format_args!("the login service: {e}"));
             }
             if closed {
@@ -441,32 +452,45 @@ fn act(link: &mut Link, call: impl FnOnce(&Connection) -> zbus::Result<()>) -> R
 
 /// The service's own words for a refusal.
 fn reason(error: &zbus::Error) -> String {
-    match error {
-        zbus::Error::MethodError(name, description, _) => match description {
-            Some(text) if !text.trim().is_empty() => text.trim().to_string(),
-            _ => name.to_string(),
-        },
-        other => other.to_string(),
-    }
+    refusal(error).unwrap_or_else(|| error.to_string())
 }
 
-fn manager(connection: &Connection) -> zbus::Result<Proxy<'static>> {
-    Proxy::new(connection, SERVICE, MANAGER_PATH, MANAGER)
+/// The words of an error reply, or `None` when the error is not a reply. zbus
+/// gives the standard `org.freedesktop.DBus.Error` names (`AccessDenied` and
+/// the like) as `FDO`, and every other name as `MethodError`.
+fn refusal(error: &zbus::Error) -> Option<String> {
+    let (name, description) = match error {
+        zbus::Error::MethodError(name, description, _) => {
+            (name.to_string(), description.as_deref())
+        }
+        zbus::Error::FDO(e) => (e.name().to_string(), e.description()),
+        _ => return None,
+    };
+    Some(match description {
+        Some(text) if !text.trim().is_empty() => text.trim().to_string(),
+        _ => name,
+    })
+}
+
+async fn manager(connection: &Connection) -> zbus::Result<Proxy<'static>> {
+    Proxy::new(connection, SERVICE, MANAGER_PATH, MANAGER).await
 }
 
 /// `ActivateSession(s)`: bring the session to the front.
-fn activate(connection: &Connection, id: &str) -> zbus::Result<()> {
-    manager(connection)?.call::<_, _, ()>("ActivateSession", &(id,))
+async fn activate(connection: &Connection, id: &str) -> zbus::Result<()> {
+    let manager = manager(connection).await?;
+    manager.call::<_, _, ()>("ActivateSession", &(id,)).await
 }
 
 /// `Suspend(b)`, `Reboot(b)` or `PowerOff(b)`, interactive = false.
-fn power(connection: &Connection, action: PowerAction) -> zbus::Result<()> {
+async fn power(connection: &Connection, action: PowerAction) -> zbus::Result<()> {
     let method = match action {
         PowerAction::Sleep => "Suspend",
         PowerAction::Restart => "Reboot",
         PowerAction::ShutDown => "PowerOff",
     };
-    manager(connection)?.call::<_, _, ()>(method, &(false,))
+    let manager = manager(connection).await?;
+    manager.call::<_, _, ()>(method, &(false,)).await
 }
 
 /// A thread that follows every signal the service sends under its path and
@@ -480,8 +504,8 @@ fn watch(connection: &Connection, wake: UnixStream) -> Option<JoinHandle<()>> {
             let rule = MatchRule::builder()
                 .msg_type(Type::Signal)
                 .sender(SERVICE)
-                .and_then(|b| b.path_namespace(MANAGER_PATH))
-                .map(|b| b.build());
+                .path_namespace(MANAGER_PATH)
+                .build();
             let rule = match rule {
                 Ok(rule) => rule,
                 Err(e) => {
@@ -489,24 +513,27 @@ fn watch(connection: &Connection, wake: UnixStream) -> Option<JoinHandle<()>> {
                     return;
                 }
             };
-            let signals = match MessageIterator::for_match_rule(rule, &connection, None) {
-                Ok(signals) => signals,
-                Err(e) => {
-                    log(
-                        WHO,
-                        format_args!("following the login service's signals: {e}"),
-                    );
-                    return;
+            block_on(async {
+                let signals = MessageStream::for_match_rule(rule, &connection, None).await;
+                let mut signals = match signals {
+                    Ok(signals) => signals,
+                    Err(e) => {
+                        log(
+                            WHO,
+                            format_args!("following the login service's signals: {e}"),
+                        );
+                        return;
+                    }
+                };
+                let mut wake = wake;
+                while let Some(message) = poll_fn(|cx| Pin::new(&mut signals).poll_next(cx)).await {
+                    if message.is_err() {
+                        break;
+                    }
+                    // A full pipe already holds a wake-up.
+                    let _ = wake.write(&[1]);
                 }
-            };
-            let mut wake = wake;
-            for message in signals {
-                if message.is_err() {
-                    break;
-                }
-                // A full pipe already holds a wake-up.
-                let _ = wake.write(&[1]);
-            }
+            });
         });
     match spawned {
         Ok(handle) => Some(handle),
@@ -523,15 +550,15 @@ fn watch(connection: &Connection, wake: UnixStream) -> Option<JoinHandle<()>> {
 /// and `CanPowerOff`. A failure of the list is an error (the connection is
 /// not good); a session that vanished between the list and its properties
 /// is left out.
-fn read(connection: &Connection) -> zbus::Result<View> {
-    let manager = manager(connection)?;
+async fn read(connection: &Connection) -> zbus::Result<View> {
+    let manager = manager(connection).await?;
     let listed: Vec<(String, u32, String, String, OwnedObjectPath)> =
-        manager.call("ListSessions", &())?;
+        manager.call("ListSessions", &()).await?;
     let mut sessions = Vec::new();
     // Every seat and none: the power question names people logged in over
     // the network or on another seat too (`logind.rs`, `View::local`).
     for (id, uid, user, seat, path) in listed {
-        let Ok(session) = session_of(connection, id, uid, user, seat, &path) else {
+        let Ok(session) = session_of(connection, id, uid, user, seat, &path).await else {
             continue;
         };
         if let Some(session) = session {
@@ -544,15 +571,16 @@ fn read(connection: &Connection) -> zbus::Result<View> {
             .cmp(&b.since.unwrap_or(0))
             .then_with(|| a.id.cmp(&b.id))
     });
-    let can = |method: &str| {
+    let can = async |method: &str| {
         manager
             .call::<_, _, String>(method, &())
+            .await
             .is_ok_and(|answer| answer == "yes")
     };
     let power = Power {
-        sleep: can("CanSuspend"),
-        restart: can("CanReboot"),
-        shut_down: can("CanPowerOff"),
+        sleep: can("CanSuspend").await,
+        restart: can("CanReboot").await,
+        shut_down: can("CanPowerOff").await,
     };
     Ok(View {
         available: true,
@@ -562,7 +590,7 @@ fn read(connection: &Connection) -> zbus::Result<View> {
 }
 
 /// The session at `path` when it is a running session of class `user`.
-fn session_of(
+async fn session_of(
     connection: &Connection,
     id: String,
     uid: u32,
@@ -570,8 +598,8 @@ fn session_of(
     seat: String,
     path: &OwnedObjectPath,
 ) -> zbus::Result<Option<SeatSession>> {
-    let properties = Proxy::new(connection, SERVICE, path.as_ref(), PROPERTIES)?;
-    let all: HashMap<String, OwnedValue> = properties.call("GetAll", &(SESSION,))?;
+    let properties = Proxy::new(connection, SERVICE, path.as_ref(), PROPERTIES).await?;
+    let all: HashMap<String, OwnedVariant> = properties.call("GetAll", &(SESSION,)).await?;
     let text = |name: &str| -> String {
         all.get(name)
             .and_then(|v| <&str>::try_from(v).ok())

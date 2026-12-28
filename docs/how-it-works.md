@@ -416,7 +416,7 @@ For the guest's `begin` see "The guest".
 
 **The helper.** `reclogind` is single-threaded on purpose (it forks the
 greeter and applies a lock-down between fork and exec), and the D-Bus library
-(`zbus`, pure Rust, blocking API) starts threads. So everything that talks to
+(`zbus`, pure Rust) starts threads. So everything that talks to
 the login service is a separate process, `reclogind --login-service`
 (`src/bin/reclogind/loginhelper.rs`), started by `reclogind` with its end of
 a socket pair as descriptor 3, the crate's own framing, `PR_SET_PDEATHSIG`
