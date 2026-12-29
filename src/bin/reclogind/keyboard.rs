@@ -20,6 +20,7 @@ use reclogin::protocol::Layout;
 pub const XORG_CONF_DIR: &str = "/etc/X11/xorg.conf.d";
 pub const VCONSOLE_CONF: &str = "/etc/vconsole.conf";
 pub const RULES_XML: &str = "/usr/share/X11/xkb/rules/evdev.xml";
+pub const RULES_XML_ALT: &str = "/usr/share/xkeyboard-config-2/rules/evdev.xml";
 
 #[derive(Default)]
 struct Setting {
@@ -34,7 +35,14 @@ pub fn configured(conf_dir: &Path, vconsole: &Path, rules_xml: &Path) -> Vec<Lay
     if setting.layout.trim().is_empty() {
         setting = read_vconsole(vconsole);
     }
-    let rules = load_rules_cached(rules_xml);
+    let rules_path = if rules_xml.exists() {
+        rules_xml
+    } else if rules_xml == Path::new(RULES_XML) && Path::new(RULES_XML_ALT).exists() {
+        Path::new(RULES_XML_ALT)
+    } else {
+        rules_xml
+    };
+    let rules = load_rules_cached(rules_path);
     let layouts: Vec<&str> = setting.layout.split(',').map(str::trim).collect();
     let variants: Vec<&str> = setting.variant.split(',').map(str::trim).collect();
     let mut out = Vec::new();

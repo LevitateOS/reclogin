@@ -218,6 +218,7 @@ fn allowed(program: &Path, brand_dir: &Path) -> Vec<(PathBuf, Access)> {
         (PathBuf::from(reclogin::page::SYSTEM_PAGE_DIR), Access::Read),
         (PathBuf::from(reclogin::page::USER_PAGES_DIR), Access::Read),
         (PathBuf::from("/usr/share/X11/xkb"), Access::Read),
+        (PathBuf::from("/usr/share/xkeyboard-config-2"), Access::Read),
         (PathBuf::from("/usr/share/X11/locale"), Access::Read),
         (PathBuf::from("/etc/xkb"), Access::Read),
         (PathBuf::from("/etc/localtime"), Access::Read),

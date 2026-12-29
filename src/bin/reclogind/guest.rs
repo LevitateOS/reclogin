@@ -201,6 +201,7 @@ const LEFTOVERS: [&str; 7] = [
 /// 60600 (`core.<command>.60600.<boot id>.<pid>.<time>…`).
 const JOURNAL_DIRS: [&str; 2] = ["/var/log/journal", "/run/log/journal"];
 const COREDUMP_DIR: &str = "/var/lib/systemd/coredump";
+const CRASH_DIR: &str = "/var/lib/crashes";
 
 // ---------------------------------------------------------------------------
 // the login service
@@ -2181,6 +2182,20 @@ fn system_records(delete: bool) -> Walk {
     }
     if let Ok(dir) = open_dir(COREDUMP_DIR.as_bytes()) {
         sweep_dir(dir.as_raw_fd(), &is_guest_coredump);
+    }
+    // AcornOS crash-record writes `<time>.<name>.<pid>.txt` containing
+    // `Process:  <pid> of user 60600`.
+    if let Ok(dir) = open_dir(CRASH_DIR.as_bytes()) {
+        let marker = format!(" of user {UID}\n");
+        let is_guest_crash = |name: &[u8]| -> bool {
+            let Ok(name_str) = std::str::from_utf8(name) else { return false };
+            if !name_str.ends_with(".txt") {
+                return false;
+            }
+            std::fs::read_to_string(std::path::Path::new(CRASH_DIR).join(name_str))
+                .is_ok_and(|text| text.lines().any(|line| line.starts_with("Process:") && line.ends_with(marker.trim_end())))
+        };
+        sweep_dir(dir.as_raw_fd(), &is_guest_crash);
     }
     walk
 }

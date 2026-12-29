@@ -556,6 +556,28 @@ impl Prepared {
         if !has(&env, "PATH") {
             set(&mut env, "PATH", DEFAULT_PATH);
         }
+        // On OpenRC/elogind, pam_systemd does not populate LANG/LC_* from
+        // /etc/locale.conf; load any unset entries here so graphical sessions
+        // inherit the configured system locale.
+        if !has(&env, "LANG") {
+            if let Ok(text) = std::fs::read_to_string("/etc/locale.conf") {
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    if let Some((key, val)) = line.split_once('=') {
+                        let key = key.trim();
+                        if (key == "LANG" || key.starts_with("LC_")) && !has(&env, key) {
+                            let val = val.trim().trim_matches('"').trim_matches('\'');
+                            if !val.is_empty() {
+                                set(&mut env, key, val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if !plan.desktop_names.is_empty() {
             set(
                 &mut env,
