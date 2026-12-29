@@ -3,7 +3,8 @@
 Three small state machines, each with one state at a time: what the person sees, how far the login is, and who has
 the computer's screen. For every state: when it is there, what it says, what the person can do, and what may follow.
 
-This is the plan. The code does not have these states yet; the last part says what is different today.
+Where they are in the code: `src/ui/stage.rs` (part 1), `src/bin/reclogind/attempt.rs` (part 2),
+`src/bin/reclogind/holder.rs` and `Program` in `greeter.rs` (part 3). How the rest works is in `how-it-works.md`.
 
 ## Rules
 
@@ -28,7 +29,7 @@ This is the plan. The code does not have these states yet; the last part says wh
 | | State | When | It says | Main button | Also possible |
 |---|---|---|---|---|---|
 | S1 | `ready` | nothing is under way | the page of who is chosen (below), and the last error if there is one | as on that page | everything on the page, power |
-| S2 | `auto` | the automatic login runs | Logging in Anna automatically, above the page of who is chosen | as on that page, but it waits | Cancel, everything on the page, power |
+| S2 | `auto` | the automatic login runs | Logging in Anna automatically, on the page of who is chosen | as on that page, but it waits | Cancel, everything on the page, power |
 | S3 | `checking` | the login was sent, or an answer was, and PAM has not decided | Checking the password… | none | Cancel |
 | S4 | `asked` | PAM waits for an answer | "One more question", or "Choose a new password" once the old one was accepted; PAM's own words | LOG IN, or CHANGE AND LOG IN | Cancel, power |
 | S5 | `starting` | PAM accepted the person; the desktop is being prepared | Starting the desktop… | none | Cancel |
@@ -37,8 +38,13 @@ This is the plan. The code does not have these states yet; the last part says wh
 | S8 | `ending_guest` | the guest session is being ended | Ending the guest session… | none | |
 | S9 | `going_down` | the system accepted the restart or shut down | Restarting… or Shutting down… | none | |
 
-- For the guest, S3 says "Preparing the guest session…". No password is checked there.
+- The words stand in the place of the line under the field, or above the button where there is no field. That place is
+  always kept free, so nothing jumps.
+- For the guest, S3 says "Preparing the guest session…" and S7 "Going back to the guest session…". No password is
+  checked there.
 - In S3 the words come at once. Everything typed so far is gone from the field, because it was sent.
+- In S3 and S5 the Cancel button stands in the place of the main button. While the screen waits the focus is on nothing,
+  so a second Enter cancels nothing; Tab goes to Cancel.
 - Switching to another console with Ctrl+Alt+F1 to F12 works in every state, and so do the keyboard layout and F1
   (the built-in screen).
 - Sleep has no state: the computer sleeps, and afterwards the screen is as it was.
@@ -66,8 +72,8 @@ At most one of these at a time. Opening one closes the other; a change to a stat
 | L2 | `session_menu`: the installed desktops | S1, S2 | the menu | a choice, Escape, a click beside it |
 | L3 | `keyboard`: the on-screen keyboard | S1 and S2 with a field, S4 | the field, through the keyboard | its own button |
 
-L3 comes back after L1 or L2 has closed, when it was open before. In S3 it stays drawn, without working keys,
-so the screen does not jump when a password is wrong.
+L3 comes back after L1 or L2 has closed, when it was open before. In S3, S5 and S6 it stays drawn, without working
+keys, so the screen does not jump when a password is wrong. Its layout key and "Hide keyboard" go on working.
 
 ### What stands beside a state
 
@@ -84,6 +90,7 @@ something, chooses someone else or opens the power question.
 | S1 | RETURN TO… | S7 |
 | S1 | End the guest session | S8 |
 | S1 | reclogind starts the automatic login | S2 |
+| S3 | the same, when both began in one moment: the typed login was turned away | S2 |
 | S1, S2, S4 | Restart or Shut down, nobody logged in | the same state until the system answers, then S9 |
 | S1, S2, S4 | Restart or Shut down, someone is logged in | the same state, with L1 over it |
 | S2, S3 | PAM accepted the person | S5 |
@@ -96,15 +103,17 @@ something, chooses someone else or opens the power question.
 | S5 | the desktop cannot start | S1, "The session could not be started." |
 | S6 | the login has really ended | S1, nothing said |
 | S7 | the session is in front | the screen goes to the session |
-| S7 | it is not | S1, "The session did not come to the front." or the system's reason |
+| S7 | it is not, within 5 seconds, or the system refused | S1, "The session did not come to the front." or the system's reason |
 | S8 | the guest has gone | S1, page `guest` |
-| S8 | it could not be ended | S1, why |
+| S8 | it could not be ended, or is still there after 70 seconds | S1, why |
+| S1 to S5 | the system accepted the restart or shut down | S9; a login in S2 to S5 is ended |
 | S9 | nothing happened for 90 seconds | S1, "The system did not restart." |
 | any | the person goes to another console | the same state. A half-typed password is overwritten and the screen says so; L1 closes |
-| any | this program is replaced after a crash | S1, "The login screen had to start again." An automatic login goes on, in S2 |
+| any | this program is replaced after a crash | S1, "The login screen had to start again." An automatic login goes on, in S2, and an accepted restart in S9 |
 
 In S2 the page of S1 is drawn as usual and typing works, so nobody has to wait for an automatic login that fails.
-Only LOG IN has to wait: it does nothing until S2 has ended, and the words above say what is going on.
+Only the main button has to wait, whatever it says: it does nothing until S2 has ended, and the words say what is
+going on.
 
 ## 2. How far the login is
 
@@ -124,12 +133,12 @@ and holds the session open.
 | A8 | `left_behind` | the worker has gone, and its desktop is still running | the desktop's processes, since when | 10 seconds, then killed |
 
 - **Why a login is ended** is one of: the person cancelled, the login screen was replaced, the worker said something
-  impossible, the console was not shown, tidying up took too long.
+  impossible, the console was not shown, tidying up took too long, the computer restarts or shuts down.
 - **Steps that may not be cut short** (the guest's cleanup, opening and closing the PAM session) hold back A7, for at
   most two minutes. After such a step the 15 seconds begin again.
 - **The answer to the login screen** follows from the state: owed in A1 and A2, and in A6 or A7 when they came from
   there. It is given exactly once, on leaving those. An answer names the login it is for, so an old one can never be
-  taken for a new one's.
+  taken for a new one's. A login screen that was replaced gets none; the new one says that it had to start again.
 - Beside the state: who, which desktop, which console, a guest or not, typed or automatic. They never change during
   a login.
 
@@ -141,6 +150,8 @@ and holds the session open.
 | A1 | PAM accepts | A2 | "Starting the desktop…" (S5) |
 | A1, A2 | the worker says it failed | A5 | why |
 | A1, A2 | Cancel | A6 | "Cancelling…" (S6) |
+| A1, A2 | the system accepted a restart or shut down | A6 | "Restarting…" or "Shutting down…" (S9) |
+| A1 to A4 | the worker says something impossible | A6 | The login could not be completed. |
 | A1, A2 | the login screen was replaced | A6; an automatic login goes on | The login screen had to start again. |
 | A2 | ready | A3 | the screen goes |
 | A3 | the console is shown and the desktop started | A4 | |
@@ -149,10 +160,11 @@ and holds the session open.
 | A4 | the desktop ends | A5 | nothing after a normal logout; see below |
 | A5 | the worker exits | A0 | |
 | A5 | it takes too long | A6, and killed as soon as that is allowed | |
-| A6 | the worker exits | A0 | nothing after Cancel, else why |
+| A5 | the worker is gone without a word | A8, or A0 when nothing runs any more | |
+| A6 | the worker exits | A0, or A8 when something of its desktop still runs | nothing after Cancel or when tidying up took too long, else why |
 | A6 | it does not | A7 | |
 | A7 | it is gone | A0, or A8 when its desktop still runs | |
-| A1, A2 | the worker is gone without a word | A0; its console is given back | The login could not be completed. |
+| A1, A2 | the worker is gone without a word | A0; from A2 its console is given back | The login could not be completed. |
 | A3, A4 | the worker is gone without a word | A8, or A0 when nothing runs any more | The desktop was ended, because the program behind it stopped. |
 | A8 | the desktop has ended | A0 | |
 | any but A0 | someone tries to log in | the same state | Try again in a moment. |
@@ -160,8 +172,9 @@ and holds the session open.
 **When the desktop ends right after it started.** When it stops within 10 seconds with an error, the login screen
 says: "The desktop stopped right after it started." A normal logout says nothing, however short the session was.
 
-**When reclogind itself stops.** A4 goes on without it. A1 to A3 and A5 to A7 are ended and waited for, and A8 is
-killed at once.
+**When reclogind itself stops.** A4 goes on without it, and so does an A5 whose desktop has just ended while its
+worker has not said so: the worker closes the session by itself. A1 to A3 and the others of A5 to A7 are ended and
+waited for, and A8 is killed at once.
 
 ## 3. Who has the screen
 
@@ -186,7 +199,8 @@ was asked to go is not counted, and a missing monitor is not a failure.
 | start | no monitor | H6 |
 | H1, H3 | the login reaches A3 | H2; the desktop comes to the front, also for a person who went to another console meanwhile |
 | H1 | the person goes to another console | H3 |
-| H1 | the system accepted "return to" | H4 |
+| H1 | the system accepted "return to" | H4; H3 at once when the console has gone already |
+| H1 | the system refused it | H1, and its reason |
 | H1, H3 | the monitor is gone when a login screen has to start | H6 |
 | H2 | the session is over, and its console or no session is in front | H5, or H1 at once when the console is already there |
 | H2 | the session is over, and the person had gone to another session | H3; nobody is pulled away |
@@ -196,9 +210,9 @@ was asked to go is not counted, and a missing monitor is not a failure.
 | H3 | the login screen's console is shown | H1 |
 | H3 | the session in front ends, and nothing took its place | H5 |
 | H4 | the session is in front | H3 |
-| H4 | it is not after 5 seconds, or the system refused | H1, "The session did not come to the front." |
+| H4 | it is not after 5 seconds | H1, "The session did not come to the front." |
 | H5 | the console is shown | H1 |
-| H5 | it is not; asked again for 10 seconds | H3 |
+| H5 | it is not, asked again for 10 seconds; or the person goes to another console | H3 |
 | H6 | a monitor is connected (looked for every 2 seconds) | H1, or H3 when someone's session is in front |
 | H1, H3, H5, H6 | the third failure within three minutes | H7 |
 
@@ -225,35 +239,3 @@ A page of its own gets the same names on its root element:
 
 The words of S2, S3 and S5 to S9 are drawn by reclogin itself in every page, as PAM's questions are. A page can
 give them its colours, and cannot hide them. `reclogin-page` previews every state, and its check covers them.
-
-## What is different today
-
-What a person notices:
-
-1. **S3 and S5 look like S1.** After Enter the built-in screen says nothing and ignores keys until PAM has decided.
-2. **S5 does not exist.** The screen is not told that the person was accepted, so preparing a desktop looks like a
-   slow password.
-3. **S2 does not exist.** An automatic login is not shown, and when it fails, a half-typed password is erased.
-4. **A desktop that stops right after it started says nothing.** Only one that never ran does. The same holds when the
-   program behind a desktop stops.
-5. **S9 does not exist.** After Restart or Shut down the screen looks as before until the computer goes, or for 90
-   seconds.
-6. **S7 and S8 look like S1** as well.
-7. **A replaced login screen says nothing** about the login that was lost.
-
-What only the code notices:
-
-8. The first machine is spread over about eight values (`busy`, `cancelling`, `returning`, `question`, `menu`,
-   `asking`, `asked`, `changing`), and two places work out the same order of screens (`ui/screens/mod.rs` and
-   `page/render.rs`).
-9. The second has five named steps and ten values beside them, such as `cancelled`, `answered`, `owe_answer` and
-   `killed`.
-10. The third has no name. It is worked out from `shown`, `waiting`, `greeter_away`, `handshake_pending`,
-    `returning` and `foreground`, in five files.
-11. An answer does not say which login it is for. The order of the messages keeps them apart.
-
-## To decide
-
-- **Cancel during an automatic login (S2).** `reclogind` can already do it; the screen has no button for it. The
-  table has the button.
-- **The 10 seconds** within which a desktop that stops is said to have stopped "right after it started".

@@ -78,8 +78,26 @@ const READY_WITHIN: Duration = Duration::from_secs(60);
 /// limit.
 const TEXT_MAX: usize = 2000;
 
+/// How the greeter's program is, one state at a time (`docs/states.md`,
+/// part 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Program {
+    /// Asked to go, and gone: a desktop has the screen, or reclogind stops.
+    None,
+    /// It has `hello` only: its display and state come once the login console
+    /// is shown ([`Daemon::finish_handshake`]).
+    Waiting,
+    /// It has its display and state and gets ready, for at most
+    /// [`READY_WITHIN`] since then. `None` while the login console is not
+    /// shown: that time does not count.
+    Starting { since: Option<Instant> },
+    /// It said `ready` (after its first frame): pings run from then on.
+    Ready,
+}
+
 pub struct Greeter {
     pub child: Child,
+    pub program: Program,
     /// reclogind's end, non-blocking: sending never waits for the greeter.
     pub channel: Channel,
     /// Messages that did not fit in the socket yet, oldest first, with
@@ -91,11 +109,6 @@ pub struct Greeter {
     /// The ping not answered yet and when it was sent.
     ping: Option<(u64, Instant)>,
     next_ping: Instant,
-    /// It said `ready` (after its first frame): pings run from then on.
-    ready: bool,
-    /// Since when it has its display and state and the login console is
-    /// shown, while it is not ready yet.
-    starting_since: Option<Instant>,
     /// The kinds of message refused while the login console was not shown,
     /// each logged once until it is shown again.
     refused: HashSet<&'static str>,
@@ -155,14 +168,13 @@ impl Greeter {
     /// after it had its display and state; once ready, its queue has not
     /// moved for five seconds, or a ping was not answered within ten.
     pub fn hung(&self, now: Instant) -> Option<&'static str> {
-        if !self.ready {
-            if self
-                .starting_since
-                .is_some_and(|t| now.duration_since(t) >= READY_WITHIN)
-            {
-                return Some("was not ready within a minute of getting its display");
+        match self.program {
+            Program::None | Program::Waiting | Program::Starting { since: None } => return None,
+            Program::Starting { since: Some(since) } => {
+                return (now.duration_since(since) >= READY_WITHIN)
+                    .then_some("was not ready within a minute of getting its display");
             }
-            return None;
+            Program::Ready => {}
         }
         if self
             .stuck_since
@@ -181,7 +193,7 @@ impl Greeter {
 
     /// The ping to send now, if one is due (none while one is unanswered).
     pub fn ping_due(&mut self, now: Instant) -> Option<u64> {
-        if !self.ready || self.ping.is_some() || now < self.next_ping {
+        if self.program != Program::Ready || self.ping.is_some() || now < self.next_ping {
             return None;
         }
         self.next_seq += 1;
@@ -202,14 +214,18 @@ impl Greeter {
     pub fn stop_pinging(&mut self) {
         self.ping = None;
         self.next_ping = Instant::now() + PING_EVERY;
-        self.starting_since = None;
+        if let Program::Starting { since } = &mut self.program {
+            *since = None;
+        }
     }
 
     /// It has its display and state, on the shown login console: the
     /// minute to get ready starts.
     pub fn handshake_done(&mut self) {
-        if !self.ready {
-            self.starting_since = Some(Instant::now());
+        if self.program == Program::Waiting {
+            self.program = Program::Starting {
+                since: Some(Instant::now()),
+            };
         }
     }
 
@@ -217,17 +233,29 @@ impl Greeter {
     pub fn shown_again(&mut self) {
         self.refused.clear();
         self.next_ping = Instant::now() + PING_EVERY;
-        if !self.ready {
-            self.starting_since = Some(Instant::now());
+        if let Program::Starting { since } = &mut self.program {
+            *since = Some(Instant::now());
         }
     }
 
     /// `ready` arrived: liveness counting starts.
     pub fn mark_ready(&mut self) {
-        if !self.ready {
-            self.ready = true;
-            self.starting_since = None;
-            self.next_ping = Instant::now() + PING_EVERY;
+        match self.program {
+            Program::Starting { .. } => {
+                self.program = Program::Ready;
+                self.next_ping = Instant::now() + PING_EVERY;
+            }
+            Program::None | Program::Waiting | Program::Ready => {
+                log(WHO, "a ready greeter was not starting; passed over");
+            }
+        }
+    }
+
+    /// Whether it takes what reclogind sends: it has its display and state.
+    pub fn listens(&self) -> bool {
+        match self.program {
+            Program::None | Program::Waiting => false,
+            Program::Starting { .. } | Program::Ready => true,
         }
     }
 
@@ -235,8 +263,10 @@ impl Greeter {
     /// `pinging`: whether pings are sent now (the login console is shown).
     /// `None`: nothing.
     pub fn next_deadline(&self, pinging: bool) -> Option<Instant> {
-        if !self.ready {
-            return self.starting_since.map(|t| t + READY_WITHIN);
+        match self.program {
+            Program::None | Program::Waiting => return None,
+            Program::Starting { since } => return since.map(|t| t + READY_WITHIN),
+            Program::Ready => {}
         }
         let ping = match self.ping {
             Some((_, sent)) => Some(sent + PONG_WITHIN),
@@ -380,14 +410,13 @@ pub fn start_with(program: &Path, account_name: &str, settings: &Settings) -> Re
     drop(prepared);
     let mut greeter = Greeter {
         child,
+        program: Program::Waiting,
         channel: ours,
         outbox: VecDeque::new(),
         stuck_since: None,
         next_seq: 0,
         ping: None,
         next_ping: Instant::now() + PING_EVERY,
-        ready: false,
-        starting_since: None,
         refused: HashSet::new(),
     };
     if let Err(e) = greeter.channel.set_nonblocking() {
@@ -405,16 +434,32 @@ pub fn start_with(program: &Path, account_name: &str, settings: &Settings) -> Re
 pub fn fit_text(message: &ToGreeter) -> Option<ToGreeter> {
     let long = |text: &str| text.chars().nth(TEXT_MAX).is_some();
     let fitted = match message {
-        ToGreeter::Prompt { id, kind, text } if long(text) => ToGreeter::Prompt {
+        ToGreeter::Prompt {
+            attempt,
+            id,
+            kind,
+            text,
+        } if long(text) => ToGreeter::Prompt {
+            attempt: *attempt,
             id: *id,
             kind: *kind,
             text: cut(text, TEXT_MAX),
         },
-        ToGreeter::Message { kind, text } if long(text) => ToGreeter::Message {
+        ToGreeter::Message {
+            attempt,
+            kind,
+            text,
+        } if long(text) => ToGreeter::Message {
+            attempt: *attempt,
             kind: *kind,
             text: cut(text, TEXT_MAX),
         },
-        ToGreeter::AuthResult { ok, text } if long(text) => ToGreeter::AuthResult {
+        ToGreeter::Notice { kind, text } if long(text) => ToGreeter::Notice {
+            kind: *kind,
+            text: cut(text, TEXT_MAX),
+        },
+        ToGreeter::AuthResult { attempt, ok, text } if long(text) => ToGreeter::AuthResult {
+            attempt: *attempt,
             ok: *ok,
             text: cut(text, TEXT_MAX),
         },
@@ -467,12 +512,10 @@ impl Daemon {
             ToDaemon::Pong { .. }
             | ToDaemon::Ready
             | ToDaemon::CloseDevice { .. }
-            | ToDaemon::Cancel => Ok(message),
+            | ToDaemon::Cancel { .. } => Ok(message),
             ToDaemon::Answer { .. } => {
                 refuse_log(self);
-                if let Next::Stop = self.on_login_message(ToDaemon::Cancel) {
-                    return Err(Next::Stop);
-                }
+                self.cancel_login();
                 Ok(ToDaemon::Answer {
                     prompt_id: u64::MAX,
                 })
@@ -484,12 +527,11 @@ impl Daemon {
                     reason: "the login console is not shown".into(),
                 }))
             }
-            ToDaemon::Begin { .. } | ToDaemon::ReturnTo { .. } | ToDaemon::EndGuest => {
+            ToDaemon::Begin { attempt, .. }
+            | ToDaemon::ReturnTo { attempt, .. }
+            | ToDaemon::EndGuest { attempt } => {
                 refuse_log(self);
-                Err(self.send(&ToGreeter::AuthResult {
-                    ok: false,
-                    text: NOT_SHOWN.into(),
-                }))
+                Err(self.refuse(attempt, NOT_SHOWN))
             }
             ToDaemon::Power { .. } => {
                 refuse_log(self);

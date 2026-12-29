@@ -140,6 +140,9 @@ const SWEEP_HELPER_WAIT: Duration = Duration::from_secs(3);
 const SWEEP_TRIES: u32 = 3;
 /// How long the removal walks of one cleanup, and its check, may take.
 const WALK_BUDGET: Duration = Duration::from_secs(30);
+/// How long the login screen waits for a guest session asked to end: its
+/// desktop's ten seconds, and the minute its worker has to tidy up.
+const GUEST_ENDS_WITHIN: Duration = Duration::from_secs(70);
 /// How often one walk may begin again because a folder moved under it.
 const MAX_RESTARTS: u32 = 64;
 /// How long the copy of the defaults into the home may take.
@@ -1149,7 +1152,7 @@ impl Daemon {
     /// A fresh state for the greeter (whether Guest is offered changed),
     /// when one runs and has its display.
     fn send_guest_state(&mut self) -> Next {
-        if self.login.greeter_away() || self.supervisor.handshake_pending {
+        if !self.greeter.listens() {
             return Next::Continue;
         }
         let state = self.supervisor.state();
@@ -1157,21 +1160,38 @@ impl Daemon {
     }
 
     /// `end_guest` from the greeter: the running guest session is asked to
-    /// end. Answered with `auth_result`: `ok` when it was asked, else why
-    /// not. The screen follows the login service's next report.
-    pub(crate) fn on_end_guest(&mut self) -> Next {
-        if end_running_session() {
-            self.logind.refresh();
-            self.send(&ToGreeter::AuthResult {
+    /// end. Answered with `auth_result`: `ok` once the login service does not
+    /// report it any more ([`Daemon::guest_gone`]), else why not.
+    pub(crate) fn on_end_guest(&mut self, attempt: u64) -> Next {
+        if !end_running_session() {
+            return self.refuse(attempt, "No guest session is running.");
+        }
+        self.logind.guest_ending = Some((attempt, Instant::now() + GUEST_ENDS_WITHIN));
+        self.logind.refresh();
+        Next::Continue
+    }
+
+    /// The guest's session was asked to end: answer once it is not listed
+    /// any more, or when that takes too long. Called when the login service
+    /// reported something new, after the greeter has the new state, and on
+    /// every turn of the main loop.
+    pub(crate) fn guest_gone(&mut self) -> Next {
+        let Some((attempt, until)) = self.logind.guest_ending else {
+            return Next::Continue;
+        };
+        if !self.logind.view.local().any(|s| s.user == NAME) {
+            self.logind.guest_ending = None;
+            return self.send(&ToGreeter::AuthResult {
+                attempt,
                 ok: true,
                 text: String::new(),
-            })
-        } else {
-            self.send(&ToGreeter::AuthResult {
-                ok: false,
-                text: "No guest session is running.".into(),
-            })
+            });
         }
+        if Instant::now() >= until {
+            self.logind.guest_ending = None;
+            return self.refuse(attempt, "The guest session did not end.");
+        }
+        Next::Continue
     }
 }
 

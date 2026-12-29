@@ -41,7 +41,8 @@ use reclogin::ui::screens::Clock;
 use serde_json::{json, Value};
 use tiny_skia::Pixmap;
 
-const USAGE: &str = "usage: reclogin-page <guide|check|get|list|images|preview|publish|remove|mcp> [options]
+const USAGE: &str =
+    "usage: reclogin-page <guide|check|get|list|images|preview|publish|remove|mcp> [options]
 
 Commands:
   guide    Print the Agent Page Standard 0.1 design guide (single source of truth).
@@ -106,10 +107,7 @@ impl Flags {
         let mut bools = Vec::new();
         let mut it = args.iter();
         while let Some(arg) = it.next() {
-            if matches!(
-                arg.as_str(),
-                "--json" | "--confirm" | "--help" | "-h"
-            ) {
+            if matches!(arg.as_str(), "--json" | "--confirm" | "--help" | "-h") {
                 bools.push(arg.clone());
                 continue;
             }
@@ -229,7 +227,10 @@ fn cmd_check(args: &[String]) -> Result<ExitCode> {
     } else if checked.report.is_ok() {
         println!("OK (Standard {STANDARD_VERSION})");
         for w in &checked.report.warnings {
-            println!("  warning [{}] {}:{}: {}", w.code, w.line, w.column, w.message);
+            println!(
+                "  warning [{}] {}:{}: {}",
+                w.code, w.line, w.column, w.message
+            );
         }
     } else {
         for p in checked
@@ -241,7 +242,10 @@ fn cmd_check(args: &[String]) -> Result<ExitCode> {
             println!("error [{}] {}:{}: {}", p.code, p.line, p.column, p.message);
         }
         for w in &checked.report.warnings {
-            println!("warning [{}] {}:{}: {}", w.code, w.line, w.column, w.message);
+            println!(
+                "warning [{}] {}:{}: {}",
+                w.code, w.line, w.column, w.message
+            );
         }
     }
     Ok(if checked.report.is_ok() {
@@ -323,7 +327,10 @@ fn cmd_get(args: &[String]) -> Result<ExitCode> {
 
 fn cmd_list(args: &[String]) -> Result<ExitCode> {
     let f = Flags::parse(args)?;
-    let sys_live = load_live(Path::new(SYSTEM_PAGE_DIR)).ok().flatten().is_some();
+    let sys_live = load_live(Path::new(SYSTEM_PAGE_DIR))
+        .ok()
+        .flatten()
+        .is_some();
     let mut pages = vec![json!({
         "target": "system",
         "title": "System login screen",
@@ -340,10 +347,17 @@ fn cmd_list(args: &[String]) -> Result<ExitCode> {
         }));
     }
     if f.has("--json") {
-        println!("{}", serde_json::to_string_pretty(&json!({ "status": "ok", "pages": pages }))?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "status": "ok", "pages": pages }))?
+        );
     } else {
         for p in pages {
-            println!("{} (live: {})", p["target"].as_str().unwrap_or(""), p["live"]);
+            println!(
+                "{} (live: {})",
+                p["target"].as_str().unwrap_or(""),
+                p["live"]
+            );
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -361,7 +375,10 @@ fn cmd_images(args: &[String]) -> Result<ExitCode> {
         imgs.push(json!({ "src": format!("assets/{name}"), "source": "page" }));
     }
     if f.has("--json") {
-        println!("{}", serde_json::to_string_pretty(&json!({ "status": "ok", "images": imgs }))?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "status": "ok", "images": imgs }))?
+        );
     } else {
         for img in imgs {
             println!("{}", img["src"].as_str().unwrap_or(""));
@@ -385,65 +402,65 @@ fn cmd_preview(args: &[String]) -> Result<ExitCode> {
         None => None,
     };
 
-    let (html, css, based_on, resolved_disclosure, base_assets_dir) =
-        if let Some(edits_path) = f.get("--edits") {
-            let (base, base_label) = match load_live(&live_dir)? {
-                Some(live) => {
-                    let lbl = live.meta.as_ref().map(|m| m.version_id.clone());
-                    (live, lbl)
-                }
-                None => {
-                    let default = load_live(&default_page_dir(&brand_dir))?.context(
-                        "cannot apply edits: no live or shipped default Agent Page exists",
-                    )?;
-                    (default, Some("default".to_string()))
-                }
-            };
-            let raw_edits = fs::read_to_string(edits_path)?;
-            let edits: Vec<DesignEdit> = serde_json::from_str(&raw_edits)?;
-            match apply_edits(&base.html, &base.css, &edits) {
-                Ok((h, c)) => (
-                    h,
-                    c,
-                    base_label,
-                    disclosure.or_else(|| base.meta.as_ref().and_then(|m| m.disclosure)),
-                    base.assets_dir,
-                ),
-                Err(errs) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "status": "invalid",
-                            "errors": errs,
-                        }))?
-                    );
-                    return Ok(ExitCode::from(1));
-                }
+    let (html, css, based_on, resolved_disclosure, base_assets_dir) = if let Some(edits_path) =
+        f.get("--edits")
+    {
+        let (base, base_label) = match load_live(&live_dir)? {
+            Some(live) => {
+                let lbl = live.meta.as_ref().map(|m| m.version_id.clone());
+                (live, lbl)
             }
-        } else if let Some(ver_id) = f.get("--version") {
-            let files = load_version(&live_dir, ver_id)?;
-            (
-                files.html,
-                files.css,
-                Some(ver_id.to_string()),
-                disclosure.or_else(|| files.meta.as_ref().and_then(|m| m.disclosure)),
-                files.assets_dir,
-            )
-        } else {
-            let html_path = f
-                .get("--html")
-                .context("--html is required (or use --edits / --version)")?;
-            let css_path = f
-                .get("--css")
-                .context("--css is required (or use --edits / --version)")?;
-            (
-                fs::read_to_string(html_path)?,
-                fs::read_to_string(css_path)?,
-                None,
-                disclosure,
-                None,
-            )
+            None => {
+                let default = load_live(&default_page_dir(&brand_dir))?
+                    .context("cannot apply edits: no live or shipped default Agent Page exists")?;
+                (default, Some("default".to_string()))
+            }
         };
+        let raw_edits = fs::read_to_string(edits_path)?;
+        let edits: Vec<DesignEdit> = serde_json::from_str(&raw_edits)?;
+        match apply_edits(&base.html, &base.css, &edits) {
+            Ok((h, c)) => (
+                h,
+                c,
+                base_label,
+                disclosure.or_else(|| base.meta.as_ref().and_then(|m| m.disclosure)),
+                base.assets_dir,
+            ),
+            Err(errs) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "status": "invalid",
+                        "errors": errs,
+                    }))?
+                );
+                return Ok(ExitCode::from(1));
+            }
+        }
+    } else if let Some(ver_id) = f.get("--version") {
+        let files = load_version(&live_dir, ver_id)?;
+        (
+            files.html,
+            files.css,
+            Some(ver_id.to_string()),
+            disclosure.or_else(|| files.meta.as_ref().and_then(|m| m.disclosure)),
+            files.assets_dir,
+        )
+    } else {
+        let html_path = f
+            .get("--html")
+            .context("--html is required (or use --edits / --version)")?;
+        let css_path = f
+            .get("--css")
+            .context("--css is required (or use --edits / --version)")?;
+        (
+            fs::read_to_string(html_path)?,
+            fs::read_to_string(css_path)?,
+            None,
+            disclosure,
+            None,
+        )
+    };
 
     let assets_dir = f
         .get("--assets-dir")
@@ -493,7 +510,7 @@ fn cmd_preview(args: &[String]) -> Result<ExitCode> {
     let brand = Brand::load(&brand_dir)?;
     let (state, form, second_screen) = match f.get("--state") {
         Some(path) => {
-            let (st, fm) = load_state_file(Path::new(path))?;
+            let (st, fm) = load_state_file(Path::new(path), 0)?;
             (st, fm, false)
         }
         None => preset
@@ -682,7 +699,10 @@ fn cmd_mcp(args: &[String]) -> Result<ExitCode> {
             "tools/list" => Ok(json!({ "tools": mcp_tool_list() })),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let tool_args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 Ok(mcp_call(name, &tool_args, &brand_dir, &preview_root))
             }
             other => Err(json!({ "code": -32601, "message": format!("unknown method {other}") })),
@@ -744,11 +764,7 @@ fn mcp_tool_list() -> Value {
                     "disclosure": { "type": "string", "enum": ["human-only", "ai-assisted", "ai-autonomous"] },
                     "state": {
                         "type": "string",
-                        "enum": [
-                            "login", "wrong-password", "return", "guest", "guest-running",
-                            "other", "no-users", "expired-password", "shutdown", "keyboard",
-                            "session-menu", "caps-lock", "second-screen"
-                        ]
+                        "enum": PreviewPreset::names()
                     },
                     "size": { "type": "string" }
                 }
@@ -802,8 +818,12 @@ fn mcp_call(name: &str, args: &Value, brand_dir: &Path, preview_root: &Path) -> 
             json!({ "isError": false, "content": [{ "type": "text", "text": guide }] })
         }
         "list_design_pages" => {
-            let sys_live = load_live(Path::new(SYSTEM_PAGE_DIR)).ok().flatten().is_some();
-            let val = json!({ "status": "ok", "pages": [{ "target": "system", "live": sys_live }] });
+            let sys_live = load_live(Path::new(SYSTEM_PAGE_DIR))
+                .ok()
+                .flatten()
+                .is_some();
+            let val =
+                json!({ "status": "ok", "pages": [{ "target": "system", "live": sys_live }] });
             json!({ "isError": false, "content": [{ "type": "text", "text": val.to_string() }] })
         }
         "list_design_images" => {
@@ -821,19 +841,31 @@ fn mcp_call(name: &str, args: &Value, brand_dir: &Path, preview_root: &Path) -> 
             let live_dir = target.live_dir();
             let val = if let Some(pid) = args.get("preview_id").and_then(Value::as_str) {
                 match load_preview(preview_root, pid, Some(&target)) {
-                    Ok((m, h, c, p)) => json!({ "status": "ok", "preview_id": m.id, "html": h, "css": c, "preview_png": p }),
-                    Err(e) => json!({ "status": "not_found", "errors": { "preview_id": format!("{e:#}") } }),
+                    Ok((m, h, c, p)) => {
+                        json!({ "status": "ok", "preview_id": m.id, "html": h, "css": c, "preview_png": p })
+                    }
+                    Err(e) => {
+                        json!({ "status": "not_found", "errors": { "preview_id": format!("{e:#}") } })
+                    }
                 }
             } else {
                 let versions = list_versions(&live_dir);
                 match load_live(&live_dir) {
-                    Ok(Some(f)) => json!({ "status": "ok", "source": "live", "live": true, "html": f.html, "css": f.css, "versions": versions }),
+                    Ok(Some(f)) => {
+                        json!({ "status": "ok", "source": "live", "live": true, "html": f.html, "css": f.css, "versions": versions })
+                    }
                     Ok(None) => match load_live(&default_page_dir(brand_dir)) {
-                        Ok(Some(f)) => json!({ "status": "ok", "source": "default", "live": false, "html": f.html, "css": f.css, "versions": versions }),
+                        Ok(Some(f)) => {
+                            json!({ "status": "ok", "source": "default", "live": false, "html": f.html, "css": f.css, "versions": versions })
+                        }
                         Ok(None) => json!({ "status": "ok", "live": false, "versions": versions }),
-                        Err(e) => json!({ "status": "try_again_later", "errors": { "page": format!("{e:#}") } }),
+                        Err(e) => {
+                            json!({ "status": "try_again_later", "errors": { "page": format!("{e:#}") } })
+                        }
                     },
-                    Err(e) => json!({ "status": "try_again_later", "errors": { "page": format!("{e:#}") } }),
+                    Err(e) => {
+                        json!({ "status": "try_again_later", "errors": { "page": format!("{e:#}") } })
+                    }
                 }
             };
             json!({ "isError": val["status"] != "ok", "content": [{ "type": "text", "text": val.to_string() }] })
@@ -844,10 +876,14 @@ fn mcp_call(name: &str, args: &Value, brand_dir: &Path, preview_root: &Path) -> 
                 .get("disclosure")
                 .and_then(Value::as_str)
                 .and_then(Disclosure::parse);
-            let (html, css, based_on, resolved_disclosure) = if let Some(edits_val) = args.get("edits") {
+            let (html, css, based_on, resolved_disclosure) = if let Some(edits_val) =
+                args.get("edits")
+            {
                 let edits: Vec<DesignEdit> = match serde_json::from_value(edits_val.clone()) {
                     Ok(e) => e,
-                    Err(e) => return json!({ "isError": true, "content": [{ "type": "text", "text": format!("invalid edits: {e}") }] }),
+                    Err(e) => {
+                        return json!({ "isError": true, "content": [{ "type": "text", "text": format!("invalid edits: {e}") }] })
+                    }
                 };
                 let (base, label) = match load_live(&live_dir) {
                     Ok(Some(f)) => {
@@ -856,9 +892,13 @@ fn mcp_call(name: &str, args: &Value, brand_dir: &Path, preview_root: &Path) -> 
                     }
                     Ok(None) => match load_live(&default_page_dir(brand_dir)) {
                         Ok(Some(f)) => (f, Some("default".to_string())),
-                        _ => return json!({ "isError": true, "content": [{ "type": "text", "text": "no live or default page available for edits" }] }),
+                        _ => {
+                            return json!({ "isError": true, "content": [{ "type": "text", "text": "no live or default page available for edits" }] })
+                        }
                     },
-                    Err(e) => return json!({ "isError": true, "content": [{ "type": "text", "text": format!("{e:#}") }] }),
+                    Err(e) => {
+                        return json!({ "isError": true, "content": [{ "type": "text", "text": format!("{e:#}") }] })
+                    }
                 };
                 match apply_edits(&base.html, &base.css, &edits) {
                     Ok((h, c)) => (
@@ -867,12 +907,20 @@ fn mcp_call(name: &str, args: &Value, brand_dir: &Path, preview_root: &Path) -> 
                         label,
                         disclosure.or_else(|| base.meta.as_ref().and_then(|m| m.disclosure)),
                     ),
-                    Err(errs) => return json!({ "isError": true, "content": [{ "type": "text", "text": json!({ "status": "invalid", "errors": errs }).to_string() }] }),
+                    Err(errs) => {
+                        return json!({ "isError": true, "content": [{ "type": "text", "text": json!({ "status": "invalid", "errors": errs }).to_string() }] })
+                    }
                 }
             } else {
                 (
-                    args.get("html").and_then(Value::as_str).unwrap_or("").to_string(),
-                    args.get("css").and_then(Value::as_str).unwrap_or("").to_string(),
+                    args.get("html")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    args.get("css")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
                     None,
                     disclosure,
                 )
@@ -880,7 +928,9 @@ fn mcp_call(name: &str, args: &Value, brand_dir: &Path, preview_root: &Path) -> 
             let preset = match args.get("state").and_then(Value::as_str) {
                 Some(raw) => match PreviewPreset::parse(raw) {
                     Some(p) => p,
-                    None => return json!({ "isError": true, "content": [{ "type": "text", "text": format!("unknown state {raw:?}; expected one of: {}", PreviewPreset::names_csv()) }] }),
+                    None => {
+                        return json!({ "isError": true, "content": [{ "type": "text", "text": format!("unknown state {raw:?}; expected one of: {}", PreviewPreset::names_csv()) }] })
+                    }
                 },
                 None => PreviewPreset::Login,
             };
@@ -891,7 +941,9 @@ fn mcp_call(name: &str, args: &Value, brand_dir: &Path, preview_root: &Path) -> 
                     "content": [{ "type": "text", "text": serde_json::to_string_pretty(&checked.report).unwrap_or_default() }]
                 });
             }
-            let (Some(doc), Some(sheet), Some(canonical)) = (checked.doc, checked.sheet, checked.canonical_html) else {
+            let (Some(doc), Some(sheet), Some(canonical)) =
+                (checked.doc, checked.sheet, checked.canonical_html)
+            else {
                 return json!({ "isError": true, "content": [{ "type": "text", "text": "validation failed" }] });
             };
             let size = args
@@ -901,17 +953,43 @@ fn mcp_call(name: &str, args: &Value, brand_dir: &Path, preview_root: &Path) -> 
                 .unwrap_or((1280, 800));
             let brand = match Brand::load(brand_dir) {
                 Ok(b) => b,
-                Err(e) => return json!({ "isError": true, "content": [{ "type": "text", "text": format!("{e:#}") }] }),
+                Err(e) => {
+                    return json!({ "isError": true, "content": [{ "type": "text", "text": format!("{e:#}") }] })
+                }
             };
             let now = Local::now();
             let (state, form, second_screen) = preset.build(Some(&brand.name), now);
-            let png = match render_preview_png(doc, sheet, brand, brand_dir, None, &state, &form, second_screen, now, size) {
+            let png = match render_preview_png(
+                doc,
+                sheet,
+                brand,
+                brand_dir,
+                None,
+                &state,
+                &form,
+                second_screen,
+                now,
+                size,
+            ) {
                 Ok(bytes) => bytes,
-                Err(e) => return json!({ "isError": true, "content": [{ "type": "text", "text": format!("{e:#}") }] }),
+                Err(e) => {
+                    return json!({ "isError": true, "content": [{ "type": "text", "text": format!("{e:#}") }] })
+                }
             };
-            let (meta, _) = match save_preview(preview_root, &target, &canonical, &css, &png, resolved_disclosure, based_on, None) {
+            let (meta, _) = match save_preview(
+                preview_root,
+                &target,
+                &canonical,
+                &css,
+                &png,
+                resolved_disclosure,
+                based_on,
+                None,
+            ) {
                 Ok(res) => res,
-                Err(e) => return json!({ "isError": true, "content": [{ "type": "text", "text": format!("{e:#}") }] }),
+                Err(e) => {
+                    return json!({ "isError": true, "content": [{ "type": "text", "text": format!("{e:#}") }] })
+                }
             };
             let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
             let summary = json!({
@@ -945,8 +1023,12 @@ fn mcp_call(name: &str, args: &Value, brand_dir: &Path, preview_root: &Path) -> 
                 Ok(json!({ "status": "ok", "version_id": live.version_id, "target": target.label() }))
             });
             match res {
-                Ok(val) => json!({ "isError": false, "content": [{ "type": "text", "text": val.to_string() }] }),
-                Err(e) => json!({ "isError": true, "content": [{ "type": "text", "text": format!("{e:#}") }] }),
+                Ok(val) => {
+                    json!({ "isError": false, "content": [{ "type": "text", "text": val.to_string() }] })
+                }
+                Err(e) => {
+                    json!({ "isError": true, "content": [{ "type": "text", "text": format!("{e:#}") }] })
+                }
             }
         }
         "remove_design" => {
@@ -954,11 +1036,17 @@ fn mcp_call(name: &str, args: &Value, brand_dir: &Path, preview_root: &Path) -> 
                 return json!({ "isError": true, "content": [{ "type": "text", "text": "confirm: true is required" }] });
             }
             match remove_live(&target.live_dir()) {
-                Ok(removed) => json!({ "isError": false, "content": [{ "type": "text", "text": json!({ "status": "ok", "removed": removed }).to_string() }] }),
-                Err(e) => json!({ "isError": true, "content": [{ "type": "text", "text": format!("{e:#}") }] }),
+                Ok(removed) => {
+                    json!({ "isError": false, "content": [{ "type": "text", "text": json!({ "status": "ok", "removed": removed }).to_string() }] })
+                }
+                Err(e) => {
+                    json!({ "isError": true, "content": [{ "type": "text", "text": format!("{e:#}") }] })
+                }
             }
         }
-        other => json!({ "isError": true, "content": [{ "type": "text", "text": format!("unknown tool {other}") }] }),
+        other => {
+            json!({ "isError": true, "content": [{ "type": "text", "text": format!("unknown tool {other}") }] })
+        }
     }
 }
 

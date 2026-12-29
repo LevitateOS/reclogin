@@ -22,32 +22,23 @@ pub mod prompt;
 pub mod second;
 pub mod shutdown;
 
-use crate::ui::form::Screen;
+use crate::ui::form::{Screen, Shown};
 use crate::ui::paint::Painter;
 
 /// Draw the screen the form is on.
 pub fn draw(p: &mut Painter, v: &login::View) {
-    if let Some(action) = v.form.question {
-        shutdown::draw(p, v, action);
-        return;
-    }
-    if crate::ui::osk::visible(v.form, v.state) {
-        keyboard::draw(p, v);
-        return;
-    }
-    if v.form.talking() {
-        conversation::draw(p, v);
-        return;
-    }
-    match v.form.screen(v.state) {
-        Screen::Login => login::draw(p, v),
-        Screen::Return | Screen::Guest => prompt::draw(p, v),
-        Screen::Other | Screen::NoUsers => other::draw(p, v),
+    match v.form.shown(v.state) {
+        Shown::PowerQuestion(action) => shutdown::draw(p, v, action),
+        Shown::Keyboard => keyboard::draw(p, v),
+        Shown::Conversation => conversation::draw(p, v),
+        Shown::Page(Screen::Login) => login::draw(p, v),
+        Shown::Page(Screen::Return | Screen::Guest) => prompt::draw(p, v),
+        Shown::Page(Screen::Other | Screen::NoUsers) => other::draw(p, v),
     }
 }
 
-use chrono::{DateTime, Datelike, Local, Timelike};
 use crate::protocol::PowerAction;
+use chrono::{DateTime, Datelike, Local, Timelike};
 
 /// What a pointer at a spot of the screen hits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +50,8 @@ pub enum Target {
     Password,
     ShowPassword,
     LogIn,
-    /// "Cancel" and "Someone else" while PAM asks further questions.
+    /// "Cancel" while there is something to cancel, and "Someone else" while
+    /// PAM asks further questions.
     Cancel,
     /// "… anyway" on the power question.
     Confirm,

@@ -44,7 +44,7 @@ use std::path::Path;
 use anyhow::Result;
 use reclogin::config::Config;
 use reclogin::log;
-use reclogin::protocol::Session;
+use reclogin::protocol::{Session, AUTOMATIC};
 use reclogin::wire::Channel;
 
 use crate::last::{self, Last};
@@ -145,7 +145,7 @@ impl Daemon {
             Err(e) => {
                 log(WHO, format_args!("{DONE_MARK}: {e}"));
                 if screen_free {
-                    let _ = self.refuse(&Entry::Automatic.line(NO_MARK));
+                    let _ = self.notice(Entry::Automatic.line(NO_MARK));
                 }
                 return;
             }
@@ -172,7 +172,7 @@ impl Daemon {
                     WHO,
                     format_args!("autologin = {name}: not on the user list; refused"),
                 );
-                let _ = self.refuse(&Entry::Automatic.line(NOT_LISTED));
+                let _ = self.notice(Entry::Automatic.line(NOT_LISTED));
                 return;
             }
             (name.to_string(), false)
@@ -183,20 +183,20 @@ impl Daemon {
                     WHO,
                     format_args!("autologin = guest refused ({:?})", self.login.guest),
                 );
-                let _ = self.refuse(&Entry::Automatic.line(text));
+                let _ = self.notice(Entry::Automatic.line(text));
                 return;
             }
         }
         let Some(session) = choose_session(config.autologin_session.as_deref(), &user, &installed)
         else {
-            let _ = self.refuse(&Entry::Automatic.line(NOTHING_INSTALLED));
+            let _ = self.notice(Entry::Automatic.line(NOTHING_INSTALLED));
             return;
         };
         log(
             WHO,
             format_args!("starting {session} for {user}, without a password"),
         );
-        let _ = self.start_login(user, is_guest, Entry::Automatic, Some(session));
+        let _ = self.start_login(user, is_guest, Entry::Automatic, AUTOMATIC, Some(session));
     }
 }
 

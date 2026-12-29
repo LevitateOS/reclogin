@@ -16,12 +16,13 @@ use reclogin::log;
 use reclogin::protocol::MessageKind;
 use tiny_skia::Pixmap;
 
-use reclogin::ui::form::{Action, Focus, Key};
 use crate::input::{Happening, TouchPhase};
 use crate::kms::NoScreen;
+use crate::{Greeter, NoMode, WHO};
+use reclogin::ui::form::{Action, Focus, Key};
 use reclogin::ui::osk::{self, Effect, KeyId};
 use reclogin::ui::screens::{self, Target};
-use crate::{Greeter, NoMode, WHO};
+use reclogin::ui::stage::Over;
 
 /// A typed password or user name is cleared after this long without input.
 const CLEAR_AFTER: Duration = Duration::from_secs(60);
@@ -152,8 +153,14 @@ impl Greeter {
     /// A key of the on-screen keyboard was pressed.
     pub(crate) fn press_key(&mut self, id: KeyId) {
         let can_switch = self.state.layouts.len() > 1;
+        // While the screen waits, the keyboard stays drawn; only its layout
+        // key and "Hide" do something.
+        if !self.form.stage.listens() && !matches!(id, KeyId::Layout | KeyId::Hide) {
+            return;
+        }
         match self.form.keyboard.press(id, can_switch) {
             Effect::None => {}
+            Effect::Hide => self.form.over = Over::Nothing,
             Effect::NextLayout => self.act(Action::NextLayout),
             Effect::Type(key) => {
                 // Enter on a key of the keyboard answers the field being
@@ -255,7 +262,7 @@ impl Greeter {
 
     /// The typed name, while no login runs for it.
     fn typed_name(&self) -> bool {
-        !self.form.user_name.is_empty() && !self.form.busy && !self.form.talking()
+        !self.form.user_name.is_empty() && self.form.stage.can_choose()
     }
 
     /// Idle: switch the screens off after `idle_seconds`, clear what was

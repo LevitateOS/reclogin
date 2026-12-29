@@ -13,37 +13,36 @@
 //! The wait begins at start-up, after a session (`login.rs`), or when the
 //! greeter ends for want of a screen (`supervise.rs`).
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use reclogin::log;
 
 use crate::display::{self, Display};
+use crate::holder::{Holder, LOOK_EVERY};
 use crate::supervise::FALLBACK_CONSOLE;
 use crate::{console, Daemon, Next, SESSION_IN_FRONT, WHO};
-
-/// How often a screen is looked for.
-const LOOK_EVERY: Duration = Duration::from_secs(2);
 
 impl Daemon {
     /// Say that we wait (once per wait), and look again later.
     pub(crate) fn start_waiting(&mut self) {
-        if self.waiting.is_none() {
+        if !self.holder.is_no_monitor() {
             log(
                 WHO,
                 "no screen is connected; the login screen waits until one is (text logins go on)",
             );
         }
-        self.waiting = Some(Instant::now() + LOOK_EVERY);
+        self.holder = Holder::NoMonitor {
+            look_at: Instant::now() + LOOK_EVERY,
+            back: None,
+        };
     }
 
     /// Let go of the display and the console, and wait. The caller starts
     /// the greeter that waits with us, or already has.
     pub(crate) fn wait_for_screen(&mut self) {
-        self.shown = false;
         self.inputs.revoke_all();
         self.display.give_up_quietly();
-        // Nothing is being returned to or watched any more.
-        self.logind_shown();
+        self.logind.refresh();
         self.console.previous = FALLBACK_CONSOLE;
         self.console.restore();
         self.start_waiting();
@@ -65,20 +64,9 @@ impl Daemon {
         }
     }
 
-    /// How long `poll` may wait before the next look.
-    pub(crate) fn waiting_ms(&self) -> Option<libc::c_int> {
-        self.waiting
-            .map(|at| at.saturating_duration_since(Instant::now()).as_millis() as libc::c_int)
-    }
-
-    /// On every turn of the main loop: when a look is due and a screen is
-    /// there, show the login screen.
+    /// A look is due (`Daemon::holder_tick`): when a screen is there, show
+    /// the login screen.
     pub(crate) fn look_for_screen(&mut self) -> Next {
-        let now = Instant::now();
-        if self.waiting.is_none_or(|at| now < at) {
-            return Next::Continue;
-        }
-        self.waiting = Some(now + LOOK_EVERY);
         if !display::screen_plugged_in() {
             return Next::Continue;
         }
@@ -105,14 +93,13 @@ impl Daemon {
             }
             return Next::Continue;
         }
-        self.waiting = None;
         if take_over {
             if let Next::Stop = self.show_greeter() {
                 return Next::Stop;
             }
         } else {
             self.display.give_up_quietly();
-            self.logind.foreground = active;
+            self.holder = Holder::Elsewhere { front: active };
             log(WHO, SESSION_IN_FRONT);
         }
         if let Some(config) = self.autologin.take() {

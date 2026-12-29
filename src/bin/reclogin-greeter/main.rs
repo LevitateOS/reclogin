@@ -33,15 +33,14 @@ use reclogin::brand::Brand;
 use reclogin::log;
 use reclogin::page::{self, LoadedPage};
 use reclogin::protocol::{
-    MessageKind, PromptKind, Secret, State, ToDaemon, ToGreeter, Who, GREETER_EXIT_NO_MODE,
-    GREETER_EXIT_NO_SCREEN, VERSION,
+    Secret, State, ToDaemon, ToGreeter, GREETER_EXIT_NO_MODE, GREETER_EXIT_NO_SCREEN, VERSION,
 };
 use tiny_skia::Pixmap;
 
-use reclogin::ui::form::{Action, Focus, Form, Goal, Row};
 use input::{Happening, Input};
 use kms::{NoScreen, Screen};
 use link::Link;
+use reclogin::ui::form::{Action, Focus, Form, Outgoing, Row};
 use reclogin::ui::paint::{Area, Look};
 use reclogin::ui::screens::{login, Clock, Target};
 
@@ -156,7 +155,6 @@ fn render_options(args: &[String]) -> Result<Option<sample::Options>> {
     }))
 }
 
-/// The first three messages: who we talk to, the display, the state.
 /// Load Brand + Look as soon as Hello arrives so font/PNG decoding overlaps
 /// with reclogind's logind handshake and taking the console.
 struct PageStore {
@@ -180,12 +178,18 @@ impl PageStore {
         let system_page = page_dir.as_deref().and_then(|dir| {
             match page::load_and_validate_dir(dir, &brand_dir) {
                 Ok(Some(p)) => {
-                    log(WHO, format_args!("loaded Agent Page from {}", dir.display()));
+                    log(
+                        WHO,
+                        format_args!("loaded Agent Page from {}", dir.display()),
+                    );
                     Some(p)
                 }
                 Ok(None) => None,
                 Err(e) => {
-                    log(WHO, format_args!("{e:#}; falling back to default Agent Page"));
+                    log(
+                        WHO,
+                        format_args!("{e:#}; falling back to default Agent Page"),
+                    );
                     None
                 }
             }
@@ -201,10 +205,7 @@ impl PageStore {
             }
             Ok(None) => None,
             Err(e) => {
-                log(
-                    WHO,
-                    format_args!("{e:#}; using built-in login screen"),
-                );
+                log(WHO, format_args!("{e:#}; using built-in login screen"));
                 None
             }
         };
@@ -233,7 +234,10 @@ impl PageStore {
                 let loaded = match page::load_and_validate_dir(&dir, &self.brand_dir) {
                     Ok(p) => p,
                     Err(e) => {
-                        log(WHO, format_args!("user page for {name}: {e:#}; falling back"));
+                        log(
+                            WHO,
+                            format_args!("user page for {name}: {e:#}; falling back"),
+                        );
                         None
                     }
                 };
@@ -247,17 +251,28 @@ impl PageStore {
     }
 }
 
-fn start(link: &mut Link) -> Result<Option<(Look, PageStore, OwnedFd, State)>> {
-    let (brand_dir, page_dir, user_pages_dir) = match link.next()? {
+/// What the first three messages bring: who we talk to (and the number of
+/// this greeter's first attempt), the display, the state.
+struct Start {
+    look: Look,
+    pages: PageStore,
+    display: OwnedFd,
+    state: State,
+    first_attempt: u64,
+}
+
+fn start(link: &mut Link) -> Result<Option<Start>> {
+    let (brand_dir, page_dir, user_pages_dir, first_attempt) = match link.next()? {
         (
             ToGreeter::Hello {
                 version,
                 brand_dir,
                 page_dir,
                 user_pages_dir,
+                first_attempt,
             },
             _,
-        ) if version == VERSION => (brand_dir, page_dir, user_pages_dir),
+        ) if version == VERSION => (brand_dir, page_dir, user_pages_dir, first_attempt),
         (ToGreeter::Hello { version, .. }, _) => {
             bail!("reclogind speaks version {version}, the greeter {VERSION}")
         }
@@ -298,7 +313,13 @@ fn start(link: &mut Link) -> Result<Option<(Look, PageStore, OwnedFd, State)>> {
             (other, _) => passed_over(&other, "state"),
         }
     };
-    Ok(Some((look, pages, display, state)))
+    Ok(Some(Start {
+        look,
+        pages,
+        display,
+        state,
+        first_attempt,
+    }))
 }
 
 struct Greeter {
@@ -311,8 +332,6 @@ struct Greeter {
     form: Form,
     frame: Pixmap,
     hits: Vec<(Area, Target)>,
-    /// The typed password, kept from Enter until PAM asks for it.
-    pending: Option<Secret>,
     paused: bool,
     dirty: bool,
     /// Pointer drawn into the frame because there is no hardware cursor.
@@ -336,13 +355,21 @@ fn run(locked: bool) -> Result<()> {
     if locked {
         sandbox::no_new_sockets()?;
     }
-    let Some((mut look, mut pages, display, state)) = start(&mut link.borrow_mut())? else {
+    let Some(Start {
+        mut look,
+        mut pages,
+        display,
+        state,
+        first_attempt,
+    }) = start(&mut link.borrow_mut())?
+    else {
         return Ok(());
     };
     // `NoScreen` passes through: `main` looks for it first.
     let mut screen = Screen::new(display).map_err(|e| e.context(NoMode))?;
     let (w, h) = screen.size();
-    let form = Form::new(&state);
+    let mut form = Form::new(&state);
+    form.next_attempt = first_attempt;
     let mut frame = Pixmap::new(w, h).context("frame size")?;
     let minute = Local::now().minute();
     // Put the first frame on screen BEFORE XKB compile + libinput device probing.
@@ -373,7 +400,6 @@ fn run(locked: bool) -> Result<()> {
         form,
         frame,
         hits,
-        pending: None,
         paused: false,
         dirty: false,
         soft_pointer: None,
@@ -546,56 +572,19 @@ impl Greeter {
                     }
                 }
             }
-            // Sent before reclogind saw the cancel: the attempt is ending.
-            ToGreeter::Prompt { .. } | ToGreeter::Message { .. } if self.form.cancelling => {
-                return Next::Continue;
-            }
-            ToGreeter::Prompt { id, kind, text } => {
-                // PAM's first question, when it is a secret one, takes the
-                // password typed on the login screen. Any other question is
-                // shown as a field of its own; a password still waiting is
-                // overwritten as it is dropped here, so it can never answer
-                // a later question (a new password, say).
-                let first = !self.form.talk.asked;
-                self.form.talk.asked = true;
-                match (first, kind, self.pending.take()) {
-                    (true, PromptKind::Secret, Some(secret)) => {
-                        self.send_answer(id, &secret);
-                    }
-                    _ => self.form.ask(id, kind, text),
-                }
-            }
-            ToGreeter::Message { kind, text } => {
-                self.form.talk.changing |= kind == MessageKind::Success;
-                self.form.talk.messages.push((kind, text));
-            }
-            // A power action was refused or failed: the service's reason,
-            // as the error line (the question, if open, stays).
-            ToGreeter::PowerRefused { text } => {
-                self.form.notice = Some((MessageKind::Error, text));
-            }
-            // reclogind's question before a restart or shut down while
-            // people are logged in: its list, not the greeter's own idea.
-            ToGreeter::PowerQuestion { action, people } => {
-                if self.paused {
-                    return Next::Continue;
-                }
-                self.form.ask_power(action, people, &self.state);
-            }
-            ToGreeter::AuthResult { ok, text } => {
-                self.pending = None;
-                // The answer to a cancel (or the attempt's own end, which
-                // crossed it): the screen is free again.
-                let cancelled = std::mem::take(&mut self.form.cancelling);
-                self.form.finish(ok, text, &self.state);
-                // An answer to `return_to`: success hands the display away
-                // (the screen is not shown any more), so nothing waits.
-                if std::mem::take(&mut self.form.returning) {
-                    self.form.busy = false;
-                }
-                if cancelled {
-                    self.form.talk.messages.clear();
-                }
+            // Not on a screen nobody sees; reclogind asks again.
+            ToGreeter::PowerQuestion { .. } if self.paused => return Next::Continue,
+            message @ (ToGreeter::AutoLogin { .. }
+            | ToGreeter::Prompt { .. }
+            | ToGreeter::Message { .. }
+            | ToGreeter::Accepted { .. }
+            | ToGreeter::Notice { .. }
+            | ToGreeter::GoingDown { .. }
+            | ToGreeter::PowerRefused { .. }
+            | ToGreeter::PowerQuestion { .. }
+            | ToGreeter::AuthResult { .. }) => {
+                let out = self.form.receive(message, &self.state);
+                self.send_all(out);
             }
             ToGreeter::Ping { seq } => {
                 // Liveness: reclogind takes a greeter that does not answer
@@ -605,18 +594,7 @@ impl Greeter {
             }
             ToGreeter::Pause => {
                 self.paused = true;
-                // A typed password does not wait on a screen nobody sees.
-                // Not silently: the screen says so when it is shown again.
-                // A password already sent (`pending`) is not affected.
-                if !self.form.password.is_empty() {
-                    self.form.clear_password();
-                    self.form.notice = Some((
-                        MessageKind::Info,
-                        "The password was cleared when you left this screen.".into(),
-                    ));
-                }
-                // Nor does a question about power wait on it.
-                self.form.close_question(&self.state);
+                self.form.left(&self.state);
                 self.input.suspend();
                 self.screen.pause();
                 // The lid may open while the input devices are let go, and
@@ -631,7 +609,10 @@ impl Greeter {
                 self.input.resume();
             }
             ToGreeter::Quit => return Next::Quit,
-            other => {
+            other @ (ToGreeter::Hello { .. }
+            | ToGreeter::Display { .. }
+            | ToGreeter::Device { .. }
+            | ToGreeter::DeviceRefused { .. }) => {
                 log(
                     WHO,
                     format_args!(
@@ -709,7 +690,7 @@ impl Greeter {
     fn press(&mut self, target: Target) {
         // An open session menu takes the click: an entry picks, anything
         // else closes it (the label itself toggles).
-        if self.form.menu.is_some() {
+        if self.form.menu().is_some() {
             match target {
                 Target::SessionOption(i) => {
                     if let Some(action) = self.form.pick_session(i, &self.state) {
@@ -717,9 +698,9 @@ impl Greeter {
                     }
                 }
                 Target::Menu => {}
-                Target::Session => self.form.menu = None,
+                Target::Session => self.form.close_menu(),
                 _ => {
-                    self.form.menu = None;
+                    self.form.close_menu();
                     self.press_outside_menu(target);
                 }
             }
@@ -729,7 +710,7 @@ impl Greeter {
     }
 
     fn press_outside_menu(&mut self, target: Target) {
-        if self.form.question.is_some() {
+        if self.form.question().is_some() {
             self.press_question(target);
             return;
         }
@@ -748,6 +729,10 @@ impl Greeter {
                 self.form.select(Row::Other, &self.state);
                 self.form.entered(&self.state);
             }
+            // The fields and buttons of a screen that waits for reclogind
+            // take no focus (nothing may be typed or sent).
+            Target::UserName | Target::Password | Target::LogIn | Target::EndGuest
+                if !self.form.stage.listens() => {}
             Target::UserName => self.form.focus = Focus::UserName,
             Target::Password => self.form.focus = Focus::Password,
             Target::ShowPassword => self.form.show_password = !self.form.show_password,
@@ -766,14 +751,13 @@ impl Greeter {
                 }
             }
             Target::Power(action) => {
-                self.form.focus = Focus::Power(action);
                 if let Some(action) = self.form.press_power(action, &self.state) {
                     self.act(action);
                 }
             }
             Target::EndGuest => {
                 self.form.focus = Focus::EndGuest;
-                self.end_guest();
+                self.act(Action::EndGuest);
             }
             Target::SessionOption(_) | Target::Menu | Target::Confirm => {}
             Target::OnScreenKeyboard => reclogin::ui::osk::open(&mut self.form, &self.state),
@@ -781,23 +765,10 @@ impl Greeter {
         }
     }
 
-    /// "End the guest session": reclogind answers with `auth_result`, `ok`
-    /// when the session was asked to end (the screen then follows the next
-    /// state, which no longer has the guest running), else why not.
-    fn end_guest(&mut self) {
-        if self.form.busy || !reclogin::ui::form::guest_running(&self.state) {
-            return;
-        }
-        self.form.notice = None;
-        self.form.busy = true;
-        self.form.returning = true;
-        self.send(&ToDaemon::EndGuest);
-    }
-
     /// A click while the power question is shown: "… anyway", "Cancel", a
     /// footer action, or the layout.
     fn press_question(&mut self, target: Target) {
-        let Some(question) = self.form.question else {
+        let Some(question) = self.form.question() else {
             return;
         };
         match target {
@@ -846,64 +817,19 @@ impl Greeter {
     }
 
     fn act(&mut self, action: Action) {
-        match action {
-            Action::SwitchConsole(number) => self.send(&ToDaemon::SwitchConsole { number }),
-            Action::ChooseSession(id) => self.send(&ToDaemon::ChooseSession { id }),
-            Action::NextLayout => self.next_layout(),
-            Action::EndGuest => self.end_guest(),
-            Action::Power { action, confirmed } => {
-                self.form.question = None;
-                self.form.focus = Focus::Power(action);
-                self.form.notice = None;
-                self.send(&ToDaemon::Power { action, confirmed });
-            }
-            Action::Cancel => {
-                // Once per attempt. The form stays busy (no new `begin` can
-                // go out) and says it is waiting until reclogind answers with
-                // `auth_result`, once the attempt has really ended.
-                if self.form.cancelling {
-                    return;
-                }
-                self.pending = None;
-                self.form.cancelling = true;
-                self.form.busy = true;
-                self.form.talk.asking = None;
-                self.form.clear_password();
-                self.form.notice = Some((MessageKind::Info, "Cancelling…".into()));
-                self.send(&ToDaemon::Cancel);
-            }
-            Action::Submit => {
-                if let Some((prompt_id, _)) = self.form.talk.asking {
-                    let secret = Secret::copy_from(&self.form.password);
-                    self.form.answered();
-                    self.send_answer(prompt_id, &secret);
-                    return;
-                }
-                let Some(goal) = self.form.goal(&self.state) else {
-                    return;
-                };
-                self.form.notice = None;
-                self.form.talk = reclogin::ui::form::Talk::default();
-                if let Goal::Return(user) = goal {
-                    // reclogind answers with `auth_result`: ok when the
-                    // session came to the front, else why not.
-                    self.form.busy = true;
-                    self.form.returning = true;
-                    self.send(&ToDaemon::ReturnTo { user });
-                    return;
-                }
-                let Goal::Begin(who) = goal else {
-                    return;
-                };
-                let password = matches!(who, Who::User { .. } | Who::TypedUser { .. });
-                let secret = password.then(|| Secret::copy_from(&self.form.password));
-                self.form.clear_password();
-                self.form.busy = true;
-                if let Some(id) = &self.form.session {
-                    self.send(&ToDaemon::ChooseSession { id: id.clone() });
-                }
-                self.send(&ToDaemon::Begin { who });
-                self.pending = secret;
+        if action == Action::NextLayout {
+            self.next_layout();
+            return;
+        }
+        let out = self.form.apply(action, &self.state);
+        self.send_all(out);
+    }
+
+    fn send_all(&self, out: Vec<Outgoing>) {
+        for one in out {
+            match one {
+                Outgoing::Message(message) => self.send(&message),
+                Outgoing::Answer { prompt_id, secret } => self.send_answer(prompt_id, &secret),
             }
         }
     }
@@ -921,7 +847,10 @@ fn render_frame(
         match page.draw(look, frame, view) {
             Ok(hits) => return hits,
             Err(e) => {
-                log(WHO, format_args!("Agent Page draw failed: {e:#}; falling back"));
+                log(
+                    WHO,
+                    format_args!("Agent Page draw failed: {e:#}; falling back"),
+                );
                 pages.fallback_only = true;
             }
         }

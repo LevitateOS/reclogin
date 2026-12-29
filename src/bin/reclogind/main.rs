@@ -9,11 +9,13 @@
 //! the front, through the helper `reclogind --login-service`, `loginhelper`),
 //! `guest`, `autologin`. With no screen connected it waits (`waiting`).
 
+mod attempt;
 mod autologin;
 mod console;
 mod display;
 mod greeter;
 mod guest;
+mod holder;
 mod host;
 mod inputs;
 mod keyboard;
@@ -46,7 +48,8 @@ use reclogin::{brand, log};
 
 use console::Console;
 use display::Display;
-use greeter::Greeter;
+use greeter::{Greeter, Program};
+use holder::Holder;
 use inputs::Inputs;
 
 const WHO: &str = "reclogind";
@@ -209,16 +212,15 @@ struct Daemon {
     display: Display,
     inputs: Inputs,
     greeter: Greeter,
-    /// Whether the login console is shown (and the display and inputs ours).
-    shown: bool,
+    /// Who has the computer's screen (`holder.rs`); the display and the
+    /// inputs are ours in `Holder::Login` only.
+    holder: Holder,
     /// Restarting the greeter, and giving up (`supervise.rs`).
     supervisor: supervise::Supervisor,
     /// The login under way and its session (`login.rs`).
     login: login::Login,
     /// Who is logged in, power, returning to a session (`logind.rs`).
     logind: logind::Service,
-    /// No screen is connected: when to look again (`waiting.rs`).
-    waiting: Option<Instant>,
     /// The settings for an automatic login put off until a screen is there.
     autologin: Option<Config>,
 }
@@ -305,11 +307,18 @@ fn run(options: Options) -> Result<()> {
         display,
         inputs,
         greeter,
-        shown,
+        // The session in front, when there is one: when it ends and nothing
+        // else is shown, the login console is (`logind.rs`).
+        holder: if shown {
+            Holder::Login
+        } else {
+            Holder::Elsewhere {
+                front: active.filter(|_| !take_over),
+            }
+        },
         supervisor,
         login: login::Login::default(),
         logind,
-        waiting: None,
         autologin: None,
     };
     daemon.login.guest = guest;
@@ -325,12 +334,6 @@ fn run(options: Options) -> Result<()> {
     } else {
         daemon.start_autologin(&loaded.config, take_over);
     }
-    if !take_over {
-        // The session in front: when it ends and nothing else is shown, the
-        // login console is (`logind.rs`).
-        daemon.logind.foreground = active;
-    }
-
     let result = daemon.serve(&signals);
     daemon.end_login();
     // Signal greeter and logind helper in parallel before reaping both.
@@ -344,11 +347,13 @@ fn run(options: Options) -> Result<()> {
 impl Daemon {
     fn serve(&mut self, signals: &OwnedFd) -> Result<()> {
         loop {
-            self.login_check_greeter();
+            if let Next::Stop = self.login_check_greeter() {
+                return Ok(());
+            }
             if let Next::Stop = self.tick() {
                 return Ok(());
             }
-            let greeter_watched = !self.login.greeter_away();
+            let greeter_watched = self.greeter.program != Program::None;
             let mut fds = [
                 libc::pollfd {
                     fd: signals.as_raw_fd(),
@@ -473,13 +478,13 @@ impl Daemon {
         // A greeter still waiting for its display and state gets nothing
         // else: what is sent meanwhile belonged to the greeter it replaced
         // (an `auth_result`, a power answer) or is renewed by the handshake
-        // (the state, pause and resume). The line kept for the next screen
-        // waits in `login.rs` and is sent after the handshake.
-        if self.supervisor.handshake_pending {
+        // (the state, pause and resume, the automatic login). The line kept
+        // for the next screen waits in `login.rs` and is sent after it.
+        if !self.greeter.listens() {
             log(
                 WHO,
                 format_args!(
-                    "{} dropped: the greeter is still starting",
+                    "{} dropped: no greeter has its display and state",
                     reclogin::protocol::Framed::kind(message)
                 ),
             );
@@ -523,19 +528,17 @@ impl Daemon {
         if let Next::Stop = self.logind_tick() {
             return Next::Stop;
         }
-        if let Next::Stop = self.look_for_screen() {
+        if let Next::Stop = self.holder_tick() {
             return Next::Stop;
         }
         let now = Instant::now();
-        if !self.login.greeter_away() {
-            if let Some(why) = self.greeter.hung(now) {
-                return self.greeter_gone(why);
-            }
-            if self.shown && !self.supervisor.handshake_pending {
-                if let Some(seq) = self.greeter.ping_due(now) {
-                    if let Next::Stop = self.send(&ToGreeter::Ping { seq }) {
-                        return Next::Stop;
-                    }
+        if let Some(why) = self.greeter.hung(now) {
+            return self.greeter_gone(why);
+        }
+        if self.holder.is_login() {
+            if let Some(seq) = self.greeter.ping_due(now) {
+                if let Next::Stop = self.send(&ToGreeter::Ping { seq }) {
+                    return Next::Stop;
                 }
             }
         }
@@ -549,16 +552,16 @@ impl Daemon {
         // Something timed in the login service's helper (a restart, a return
         // to check) shortens the wait.
         // A running session's desktop is looked at now and then
-        // (`login.rs`), and while waiting for a screen so is that
-        // (`waiting.rs`).
-        let other = [
-            self.logind.wait_ms(),
-            self.login.wait_ms(),
-            self.waiting_ms(),
-        ]
-        .into_iter()
-        .flatten()
-        .min();
+        // (`login.rs`), and so is a console asked for, and a screen
+        // (`Holder::next_at`).
+        let holder = self.holder.next_at().map(|at| {
+            let left = at.saturating_duration_since(Instant::now());
+            (left.as_millis() as libc::c_int).max(10)
+        });
+        let other = [self.logind.wait_ms(), self.login.wait_ms(), holder]
+            .into_iter()
+            .flatten()
+            .min();
         match (self.greeter_timeout(), other) {
             (-1, Some(ms)) => ms,
             (base, Some(ms)) => base.min(ms),
@@ -570,10 +573,7 @@ impl Daemon {
         if self.login.wants_tick() {
             return 250;
         }
-        if self.login.greeter_away() {
-            return -1;
-        }
-        let pinging = self.shown && !self.supervisor.handshake_pending;
+        let pinging = self.holder.is_login();
         match self.greeter.next_deadline(pinging) {
             Some(at) => {
                 let left = at.saturating_duration_since(Instant::now());
@@ -588,8 +588,8 @@ impl Daemon {
             // Each is answered as the kernel requires; what follows is
             // decided by which console is shown (`Daemon::console_changed`).
             console::RELEASE_SIGNAL => {
-                if self.shown {
-                    self.release_display();
+                if self.holder.is_login() {
+                    self.release_display(Holder::Elsewhere { front: None });
                 }
                 if let Err(e) = self.console.allow_release() {
                     log(WHO, format_args!("letting the console go: {e}"));
@@ -622,7 +622,7 @@ impl Daemon {
     fn on_message(&mut self, message: ToDaemon) -> Next {
         // While the login console is not shown the greeter is obeyed in
         // nothing that acts (`greeter.rs`, `Daemon::refuse_while_paused`).
-        let message = if self.shown && self.console.is_shown() {
+        let message = if self.holder.is_login() && self.console.is_shown() {
             message
         } else {
             match self.refuse_while_paused(message) {
@@ -639,7 +639,7 @@ impl Daemon {
             ToDaemon::OpenDevice { request_id, path } => {
                 // Only to a greeter on the login console, asked of the
                 // kernel each time.
-                let opened = if self.shown && self.console.is_shown() {
+                let opened = if self.holder.is_login() && self.console.is_shown() {
                     self.inputs
                         .open(self.supervisor.generation, request_id, &path)
                 } else {
@@ -671,7 +671,7 @@ impl Daemon {
             }
             message @ (ToDaemon::Begin { .. }
             | ToDaemon::Answer { .. }
-            | ToDaemon::Cancel
+            | ToDaemon::Cancel { .. }
             | ToDaemon::ChooseSession { .. }) => self.on_login_message(message),
             ToDaemon::Pong { seq } => {
                 self.greeter.pong(seq);
@@ -691,8 +691,8 @@ impl Daemon {
             // The layout picked on the screen lasts until the greeter is
             // restarted; nothing is kept here (`keyboard.rs`).
             ToDaemon::SetLayout { .. } => Next::Continue,
-            ToDaemon::ReturnTo { user } => self.on_return_to(user),
-            ToDaemon::EndGuest => self.on_end_guest(),
+            ToDaemon::ReturnTo { attempt, user } => self.on_return_to(attempt, user),
+            ToDaemon::EndGuest { attempt } => self.on_end_guest(attempt),
             ToDaemon::Power { action, confirmed } => self.on_power(action, confirmed),
         }
     }
@@ -701,6 +701,7 @@ impl Daemon {
     /// it is not counted as a failure and no new greeter is started.
     fn stop_greeter(&mut self) {
         self.supervisor.stopping(self.greeter.child.id());
+        self.greeter.program = Program::None;
         if let Ok(Some(_)) = self.greeter.child.try_wait() {
             return;
         }
@@ -721,7 +722,7 @@ impl Daemon {
     /// The inputs revoked, the display given up, the console as it was.
     fn give_back(&mut self) {
         self.inputs.revoke_all();
-        if self.waiting.is_some() {
+        if self.holder.is_no_monitor() {
             // Given up already.
             self.display.give_up_quietly();
         } else {

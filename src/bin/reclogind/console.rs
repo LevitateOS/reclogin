@@ -22,11 +22,14 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use reclogin::log;
 use reclogin::protocol::ToGreeter;
 
+use crate::greeter::Program;
+use crate::holder::{Due, Holder};
 use crate::{Daemon, Next, WHO};
 
 const KDGETMODE: libc::c_ulong = 0x4B3B;
@@ -271,6 +274,8 @@ impl Console {
     }
 }
 
+const NOT_IN_FRONT: &str = "The session did not come to the front.";
+
 impl Drop for Console {
     fn drop(&mut self) {
         self.restore();
@@ -335,35 +340,91 @@ impl Daemon {
     /// console the kernel says is shown, never on the order they came in.
     pub(crate) fn console_changed(&mut self) -> Next {
         // The console is not held and there is nothing to show on it.
-        if self.waiting.is_some() {
+        if self.holder.is_no_monitor() {
             return Next::Continue;
         }
         if !self.console.is_shown() {
-            if self.shown {
-                self.release_display();
+            if self.holder.is_login() {
+                self.release_display(Holder::Elsewhere { front: None });
             }
-            // A desktop now in front: when it ends and nothing else is
-            // shown, the login console is (`logind.rs`).
-            if let Some(active) = self.console.active() {
-                let desktop =
-                    self.logind.view.local().any(|s| {
-                        s.console == active && matches!(s.kind.as_str(), "wayland" | "x11")
-                    });
-                if desktop {
-                    self.logind.foreground = Some(active);
-                }
-            }
-            return Next::Continue;
+            return self.console_left();
         }
         // A session is starting or runs (its console comes back), or the
         // last one is still closing (a greeter is started now): `login.rs`.
         if let Some(next) = self.login_on_acquire() {
             return next;
         }
-        if self.shown {
+        if self.holder.is_login() {
             return Next::Continue;
         }
         self.show_greeter()
+    }
+
+    /// Another console than the login console is shown (H3). A desktop now
+    /// in front is watched: when it ends and nothing else is shown, the login
+    /// console is (`logind.rs`).
+    fn console_left(&mut self) -> Next {
+        let (next, handed) = self.holder.left(self.desktop_in_front());
+        self.holder = next;
+        match handed {
+            Some(attempt) => self.send(&ToGreeter::AuthResult {
+                attempt,
+                ok: true,
+                text: String::new(),
+            }),
+            None => Next::Continue,
+        }
+    }
+
+    /// The timed part of who has the screen, on every turn of the main loop.
+    pub(crate) fn holder_tick(&mut self) -> Next {
+        let active = match self.holder {
+            Holder::HandingOver { .. } | Holder::ComingBack { .. } | Holder::NoMonitor { .. } => {
+                self.console.active()
+            }
+            Holder::Login | Holder::Session { .. } | Holder::Elsewhere { .. } | Holder::GaveUp => {
+                None
+            }
+        };
+        let (next, due) = self
+            .holder
+            .tick(Instant::now(), self.console.number, active);
+        self.holder = next;
+        match due {
+            Due::Nothing => Next::Continue,
+            // The kernel forgets a switch away from a console whose session
+            // has not given it back yet (a session ended from outside, whose
+            // desktop still runs).
+            Due::AskAgain => {
+                let wanted = if self.holder.is_no_monitor() {
+                    crate::supervise::FALLBACK_CONSOLE
+                } else {
+                    self.console.number
+                };
+                if let Err(e) = self.console.switch_to(wanted) {
+                    log(WHO, format_args!("showing console {wanted} again: {e}"));
+                }
+                Next::Continue
+            }
+            Due::Look => self.look_for_screen(),
+            // Answered there (`show_greeter`).
+            Due::NotHandedOver => self.retake_display(),
+            Due::HandedOver { attempt } => self.send(&ToGreeter::AuthResult {
+                attempt,
+                ok: true,
+                text: String::new(),
+            }),
+        }
+    }
+
+    /// The console shown, when a user's desktop runs on it.
+    pub(crate) fn desktop_in_front(&self) -> Option<u32> {
+        let active = self.console.active()?;
+        self.logind
+            .view
+            .local()
+            .any(|s| s.console == active && matches!(s.kind.as_str(), "wayland" | "x11"))
+            .then_some(active)
     }
 
     /// The login console is shown: the display taken, and the greeter given
@@ -372,15 +433,26 @@ impl Daemon {
     pub(crate) fn show_greeter(&mut self) -> Next {
         let reopened = match self.take_display_for_greeter() {
             Some(reopened) => reopened,
-            None => return Next::Continue,
+            // Left again meanwhile (the display is given up).
+            None => {
+                if self.holder.is_no_monitor() {
+                    self.holder = Holder::Elsewhere { front: None };
+                }
+                return self.console_left();
+            }
         };
-        self.shown = true;
-        self.logind_shown();
+        let (next, not_handed) = self.holder.shown();
+        self.holder = next;
+        // The list is read again.
+        self.logind.refresh();
         if reopened {
             // The greeter holds the old device: a fresh one gets the new one.
             // Its going is reclogind's doing and not counted.
             self.stop_greeter();
             self.inputs.revoke_all();
+            if not_handed.is_some() {
+                self.keep_notice(NOT_IN_FRONT.into());
+            }
             return match self.supervisor.launch_until_up(&self.display, true) {
                 Ok(greeter) => {
                     self.greeter = greeter;
@@ -389,12 +461,26 @@ impl Daemon {
                 Err(reason) => self.give_up(&reason),
             };
         }
-        if self.supervisor.handshake_pending {
+        match self.greeter.program {
             // Started while the console was not shown.
-            return self.finish_handshake();
+            Program::Waiting => return self.finish_handshake(),
+            Program::None | Program::Starting { .. } | Program::Ready => {}
         }
         self.greeter.shown_again();
-        self.send(&ToGreeter::Resume)
+        if let Next::Stop = self.send(&ToGreeter::Resume) {
+            return Next::Stop;
+        }
+        if let Some(attempt) = not_handed {
+            log(
+                WHO,
+                "the session did not come to the front; the login screen stays",
+            );
+            if let Next::Stop = self.refuse(attempt, NOT_IN_FRONT) {
+                return Next::Stop;
+            }
+        }
+        // A line kept while the console was not shown.
+        self.send_notice()
     }
 
     /// After a session ended, whether the login console should be shown:
@@ -444,7 +530,6 @@ impl Daemon {
                 "the login console was left while the display was being taken",
             );
             self.display.give_up_quietly();
-            self.shown = false;
             return None;
         }
         Some(reopened)

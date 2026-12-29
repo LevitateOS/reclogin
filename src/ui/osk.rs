@@ -19,7 +19,8 @@
 
 use crate::protocol::State;
 
-use super::form::{Focus, Form, Key};
+use super::form::{Focus, Form, Key, Shown};
+use super::stage::{Over, Stage};
 
 /// Keys in each of the four rows: digits, `Q` row, `A` row, `Z` row.
 pub const ROW_LEN: [usize; 4] = [10, 10, 9, 9];
@@ -135,11 +136,12 @@ pub enum Effect {
     /// Give the form this key, as if it had been typed.
     Type(Key),
     NextLayout,
+    /// Put the keyboard away.
+    Hide,
 }
 
 /// The keyboard's state; part of the form.
 pub struct Osk {
-    pub open: bool,
     pub shift: Shift,
     pub symbols: bool,
     /// The key held down by the pointer or a finger, drawn pressed.
@@ -155,7 +157,6 @@ pub struct Osk {
 impl Default for Osk {
     fn default() -> Osk {
         Osk {
-            open: false,
             shift: Shift::Off,
             symbols: false,
             pressed: None,
@@ -216,9 +217,8 @@ impl Osk {
                 }
             }
             KeyId::Hide => {
-                self.open = false;
                 self.reset();
-                Effect::None
+                Effect::Hide
             }
         }
     }
@@ -250,24 +250,33 @@ impl Osk {
 }
 
 /// Whether the screen the form is on has a field to type into (so the
-/// keyboard can be shown): a login password, a user name, or a question.
+/// keyboard can be shown): a login password, a user name, or a question. It
+/// stays drawn, without working keys, while the login is checked, started or
+/// cancelled, so that nothing jumps.
 pub fn eligible(form: &Form, state: &State) -> bool {
-    form.question.is_none() && (form.talking() || form.screen(state).has_password())
+    match form.stage {
+        Stage::Ready
+        | Stage::Auto { .. }
+        | Stage::Checking { .. }
+        | Stage::Asked { .. }
+        | Stage::Starting { .. }
+        | Stage::Cancelling { .. } => form.talking() || form.screen(state).has_password(),
+        Stage::Returning { .. } | Stage::EndingGuest { .. } | Stage::GoingDown { .. } => false,
+    }
 }
 
 /// Whether the keyboard is on the screen now.
 pub fn visible(form: &Form, state: &State) -> bool {
-    form.keyboard.open && eligible(form, state)
+    form.shown(state) == Shown::Keyboard
 }
 
 /// Open the keyboard (the footer's button, or a touch on a field). Focus
 /// goes to a field if it is not on one, so keys type somewhere.
 pub fn open(form: &mut Form, state: &State) {
-    if !eligible(form, state) {
+    if form.question().is_some() || !form.stage.listens() || !eligible(form, state) {
         return;
     }
-    form.menu = None;
-    form.keyboard.open = true;
+    form.over = Over::Keyboard;
     form.keyboard.reset();
     if form.talking() {
         form.focus = Focus::Password;

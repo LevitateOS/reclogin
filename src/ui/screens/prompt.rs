@@ -13,8 +13,8 @@ use super::login::{
     list_height, session_menu, Line, View, FOOTER_H, FORM_W, FORM_X, HEIGHT, TOP,
 };
 use super::{Screen, Target};
-use chrono::{DateTime, Datelike, Local, TimeZone};
 use crate::protocol::RunningSession;
+use chrono::{DateTime, Datelike, Local, TimeZone};
 
 use crate::ui::form::{guest_running, Focus};
 use crate::ui::paint::text::{Face, Style};
@@ -146,7 +146,8 @@ pub fn draw(p: &mut Painter, v: &View) {
         .filter(|l| !matches!(l, Line::Caps))
         .collect();
     let heights = line_heights(p, &lines);
-    let lines_h: f32 = heights.iter().map(|h| 10.0 + h).sum();
+    // A little more room above them than a line of the text has.
+    let lines_h: f32 = 8.0 + heights.iter().map(|h| 10.0 + h).sum::<f32>();
     // The quiet second button of a running guest session, under the first.
     let end_guest = guest_back.then(|| {
         p.lay(
@@ -186,10 +187,11 @@ pub fn draw(p: &mut Painter, v: &View) {
         );
         y += h;
     }
-    let y = draw_lines(p, &lines, &heights, y);
+    let y = draw_lines(p, &lines, &heights, y + 8.0);
 
     let menu = action_row(p, v, y + 30.0, &button);
-    if let Some(label) = &end_guest {
+    // Its place stays empty while the screen waits.
+    if let Some(label) = end_guest.as_ref().filter(|_| v.form.stage.can_choose()) {
         let top = y + 30.0 + 52.0 + 24.0;
         p.put(label, FORM_X, top);
         p.rule_h(FORM_X, top + label.height + 2.0, label.width, 1.0, pal.rule);

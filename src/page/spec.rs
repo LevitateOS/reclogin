@@ -3,6 +3,8 @@
 //! Every validator (`html.rs`, `css.rs`, `render.rs`) and the generated design
 //! guide (`generate_guide`) read from these exact tables so documented === allowed.
 
+use super::preview::PreviewPreset;
+
 /// Agent Page Standard version implemented here.
 pub const STANDARD_VERSION: &str = "0.1";
 
@@ -70,7 +72,19 @@ pub const ALLOWED_ELEMENTS: &[(&str, &[&str])] = &[
     ("br", &[]),
     ("hr", &[]),
     ("ap-slot", &["name"]),
-    ("svg", &["viewbox", "width", "height", "fill", "stroke", "stroke-width", "preserveaspectratio", "xmlns"]),
+    (
+        "svg",
+        &[
+            "viewbox",
+            "width",
+            "height",
+            "fill",
+            "stroke",
+            "stroke-width",
+            "preserveaspectratio",
+            "xmlns",
+        ],
+    ),
 ];
 
 pub fn allowed_element_attrs(tag: &str) -> Option<&'static [&'static str]> {
@@ -183,7 +197,7 @@ pub const SLOTS: &[SlotDef] = &[
         protected: true,
         min_w: 260.0,
         min_h: 120.0,
-        description: "Greeting, password / username input, error & Caps Lock notices, and LOG IN button.",
+        description: "Greeting, password / username input, error & Caps Lock notices, what the login waits for (`Checking the password…`), and the LOG IN / Cancel buttons.",
     },
     SlotDef {
         name: "power",
@@ -243,21 +257,45 @@ pub fn find_slot(name: &str) -> Option<&'static SlotDef> {
 // Style hook CSS custom properties read by host-drawn slots
 
 pub const SLOT_STYLE_HOOKS: &[(&str, &str)] = &[
-    ("--reclogin-surface", "Panel / card surface colour inside slots."),
-    ("--reclogin-surface-sunken", "Input field background colour."),
-    ("--reclogin-surface-raised", "Raised dropdown / menu surface colour."),
+    (
+        "--reclogin-surface",
+        "Panel / card surface colour inside slots.",
+    ),
+    (
+        "--reclogin-surface-sunken",
+        "Input field background colour.",
+    ),
+    (
+        "--reclogin-surface-raised",
+        "Raised dropdown / menu surface colour.",
+    ),
     ("--reclogin-text", "Primary text colour inside slots."),
     ("--reclogin-text-secondary", "Secondary label text colour."),
     ("--reclogin-text-muted", "Muted hint text colour."),
-    ("--reclogin-accent", "Selected row, active indicator, and focus ring colour."),
-    ("--reclogin-accent-ink", "Text/icon colour drawn on top of `--reclogin-accent`."),
-    ("--reclogin-action", "Primary button fill colour (LOG IN / Return)."),
+    (
+        "--reclogin-accent",
+        "Selected row, active indicator, and focus ring colour.",
+    ),
+    (
+        "--reclogin-accent-ink",
+        "Text/icon colour drawn on top of `--reclogin-accent`.",
+    ),
+    (
+        "--reclogin-action",
+        "Primary button fill colour (LOG IN / Return).",
+    ),
     ("--reclogin-on-action", "Primary button text colour."),
-    ("--reclogin-rule", "Hairline divider and unfocused border colour."),
+    (
+        "--reclogin-rule",
+        "Hairline divider and unfocused border colour.",
+    ),
     ("--reclogin-bad", "Error border and error message colour."),
     ("--reclogin-ok", "Success message colour."),
     ("--reclogin-warn", "Caps Lock warning colour."),
-    ("--reclogin-radius", "Corner radius in px applied to inputs, buttons, and avatar boxes (0..24)."),
+    (
+        "--reclogin-radius",
+        "Corner radius in px applied to inputs, buttons, and avatar boxes (0..24).",
+    ),
 ];
 
 // ---------------------------------------------------------------------------
@@ -398,11 +436,7 @@ impl ToolNames {
 
 /// Generate the complete, machine-readable Agent Page Standard 0.1 design guide
 /// directly from the validator tables above (H1, H2).
-pub fn generate_guide(
-    tools: ToolNames,
-    brand_images: &[String],
-    page_assets: &[String],
-) -> String {
+pub fn generate_guide(tools: ToolNames, brand_images: &[String], page_assets: &[String]) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "# reclogin Agent Page Design Guide (Standard {STANDARD_VERSION})\n\n"
@@ -478,9 +512,10 @@ pub fn generate_guide(
     out.push_str(
         "The runtime root element receives these attributes so your CSS can react to every user-noticeable login state:\n\
          - `data-screen`: `\"login\" | \"return\" | \"guest\" | \"other\" | \"no-users\" | \"conversation\" | \"shutdown\" | \"keyboard\" | \"second\"`\n\
+         - `data-state`: `\"ready\" | \"auto\" | \"checking\" | \"asked\" | \"starting\" | \"cancelling\" | \"returning\" | \"ending-guest\" | \"going-down\"` (what the login is doing; `ready` waits for the person, `asked` shows a further question of PAM's, `auto` is an automatic login with the page still usable)\n\
          - `data-user=\"<account>\"` (when a listed user is selected)\n\
          - `data-error=\"true\"` (when an authentication error notice or PAM error message is displayed)\n\
-         - `data-busy=\"true\"` (while a login, return, or guest-end request is in flight)\n\
+         - `data-busy=\"true\"` (while a login, return, or guest-end request is in flight, or the computer goes down: every `data-state` but `ready`, `auto` and `asked`)\n\
          - `data-caps-lock=\"true\"` (when Caps Lock is active)\n\
          - `data-menu-open=\"true\"` (when the session selector menu is open)\n\
          - `data-guest-running=\"true\"` (when a guest session is currently running)\n\
@@ -489,10 +524,18 @@ pub fn generate_guide(
          - `conversation` (PAM further questions / expired password), `shutdown` (power confirmation), and `keyboard` (on-screen keyboard) are rendered **cohesively inside your Agent Page canvas** using a protective host scrim and your resolved `--reclogin-*` custom properties (including `--reclogin-radius`). All PAM prompts, power confirmation dialogs, and OSK keys remain 100% host-drawn and protected — they can never be hidden, replaced, or spoofed.\n\
          - `session` menu opens anchored near `<ap-slot name=\"session\">` (or centered if omitted) using the slot's resolved `--reclogin-*` tokens, always on top.\n\
          - `second` (secondary monitors) renders with no interactive slots or hit areas. If your CSS defines `[data-screen=\"second\"]` rules (e.g. hiding `.top`, `.workspace`, `.bar` and adjusting backgrounds or `--reclogin-*` tokens), those apply directly; otherwise a protective scrim dims the primary canvas. The host then draws the ambient brand mark, OS name, and \"Log in on the other screen.\" on top.\n\
-         - Validation (`verify_drawn`) checks declared `<ap-slot>` visibility, bounds, minimum size, opacity, and occlusion across viewports (`1920×1080`, `1280×800`, `1024×768`) and states (`login`, `other`, `wrong-password`, `expired-password`, `shutdown`).\n\n\
-         ### Preview State Presets\n\n\
-         Preview any state before publishing: `login`, `wrong-password`, `return`, `guest`, `guest-running`, `other`, `no-users`, `expired-password`, `shutdown`, `keyboard`, `session-menu`, `caps-lock`, `second-screen`.\n\n",
+         - What the login waits for (`Checking the password…`, `Starting the desktop…`, `Going back to Ada's desktop…` and the like) and its Cancel button are host-drawn in `<ap-slot name=\"auth\">`, in the line under the field that every page has. Style around them with `data-state`; hiding, fading or covering the slot in any of these states is an error.\n\
+         - Validation (`verify_drawn`) checks declared `<ap-slot>` visibility, bounds, minimum size, opacity, and occlusion across viewports (`1920×1080`, `1280×800`, `1024×768`) and states (`login`, `other`, `wrong-password`, `expired-password`, `shutdown`, `auto`, `checking`, `starting`, `cancelling`, `returning`, `ending-guest`, `restarting`, `shutting-down`).\n\n\
+         ### Preview State Presets\n\n",
     );
+    let presets: Vec<String> = PreviewPreset::names()
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect();
+    out.push_str(&format!(
+        "Preview any state before publishing: {}.\n\n",
+        presets.join(", ")
+    ));
 
     out.push_str("## Allowed HTML Elements (H9)\n\n");
     out.push_str(&format!(

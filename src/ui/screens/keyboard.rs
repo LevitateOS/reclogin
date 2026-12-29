@@ -14,12 +14,11 @@
 use crate::brand::Rgb;
 
 use super::login::{
-    draw_lines, form_lines, layout_label, line_heights, password_field, user_row, View, FIELD_H,
-    FIELD_W, FORM_W, FORM_X, HEIGHT, LEFT, LIST_W, RIGHT, ROW_H, TOP, WIDTH,
+    buttons, draw_lines, form_lines, layout_label, line_heights, password_field, user_row, Line,
+    View, FIELD_H, FIELD_W, FORM_W, FORM_X, HEIGHT, LEFT, LIST_W, RIGHT, ROW_H, TOP, WIDTH,
 };
 use super::other::user_name_field;
 use super::{Screen, Target};
-use crate::ui::form::Focus;
 use crate::ui::osk::{KeyId, Shift};
 use crate::ui::paint::icons;
 use crate::ui::paint::text::{Face, Style};
@@ -62,7 +61,7 @@ pub fn draw(p: &mut Painter, v: &View) {
             .unwrap_or(&u.name)
             .to_string()
     });
-    let (head, tail): (String, String) = if v.form.talk.changing {
+    let (head, tail): (String, String) = if v.form.changing() {
         ("Choose a ".into(), "new password.".into())
     } else if talking {
         ("One more ".into(), "question.".into())
@@ -90,8 +89,7 @@ pub fn draw(p: &mut Painter, v: &View) {
     let message_style = sans(16.0, pal.text_secondary).line_height(1.5);
     let messages: Vec<_> = if talking {
         v.form
-            .talk
-            .messages
+            .messages()
             .iter()
             .flat_map(|(kind, text)| {
                 text.lines()
@@ -111,10 +109,13 @@ pub fn draw(p: &mut Painter, v: &View) {
 
     // On a question screen PAM's messages are drawn above the field, so the
     // lines under it are only the error and Caps Lock ones.
-    let lines: Vec<_> = form_lines(v, false)
+    let mut lines: Vec<_> = form_lines(v, false)
         .into_iter()
         .skip(messages.len())
         .collect();
+    if lines.is_empty() {
+        lines.push(Line::Room);
+    }
     let heights = line_heights(p, &lines);
     let lines_h: f32 = heights.iter().map(|h| 10.0 + h).sum();
 
@@ -202,8 +203,7 @@ pub fn draw(p: &mut Painter, v: &View) {
         }
         let label = v
             .form
-            .talk
-            .fields
+            .fields()
             .last()
             .map(|f| {
                 f.label
@@ -226,7 +226,12 @@ pub fn draw(p: &mut Painter, v: &View) {
         field_top = y + field_label_h + 10.0;
         password_field(p, v, field_top);
     }
-    log_in_button(p, v, FORM_X + FIELD_W + 24.0, field_top);
+    let label = if v.form.changing() {
+        "CHANGE AND LOG IN"
+    } else {
+        "LOG IN"
+    };
+    buttons(p, v, FORM_X + FIELD_W + 24.0, field_top, BUTTON_H, label);
     draw_lines(p, &lines, &heights, field_top + FIELD_H);
 
     keys(p, v);
@@ -261,33 +266,6 @@ fn other_row(p: &mut Painter, top: f32) {
     );
     p.put(&label, LEFT + 98.0, center - label.height / 2.0);
     p.rule_h(LEFT, top + ROW_H - 1.0, LIST_W, 1.0, pal.rule);
-}
-
-/// "Log in" (or "Change and log in") beside the password field, 60 high.
-fn log_in_button(p: &mut Painter, v: &View, x: f32, top: f32) {
-    let pal = p.palette();
-    let text = if v.form.talk.changing {
-        "CHANGE AND LOG IN"
-    } else {
-        "LOG IN"
-    };
-    let label = p.lay(
-        &[(
-            text,
-            Style::new(Face::Sans, 13.0, pal.on_action)
-                .weight(600)
-                .tracking(0.1),
-        )],
-        None,
-        false,
-    );
-    let w = 34.0 + label.width + 34.0;
-    p.fill_box(x, top, w, BUTTON_H, pal.action);
-    p.put(&label, x + 34.0, top + (BUTTON_H - label.height) / 2.0);
-    if v.form.focus == Focus::LogIn {
-        p.border_box(x - 4.0, top - 4.0, w + 8.0, BUTTON_H + 8.0, 1.0, pal.text);
-    }
-    p.hit(x, top, w, BUTTON_H, Target::LogIn);
 }
 
 /// `a` moved `t` of the way to `b`.

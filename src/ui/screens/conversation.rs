@@ -10,14 +10,15 @@
 //! design's, in 1920×1080 units.
 
 use super::login::{
-    footer, header, header_height, message_look, notice_line, password_field, user_row, View,
-    FIELD_H, FIELD_W, FOOTER_H, FORM_W, FORM_X, HEIGHT, LEFT, LIST_W, ROW_H, TOP,
+    buttons, draw_lines, footer, header, header_height, line_heights, message_look, password_field,
+    user_row, waiting_lines, Line, View, FIELD_H, FIELD_W, FOOTER_H, FORM_W, FORM_X, HEIGHT, LEFT,
+    LIST_W, ROW_H, TOP,
 };
 use super::Target;
-use crate::ui::form::{Answered, Focus};
 use crate::ui::paint::icons;
 use crate::ui::paint::text::{Face, Style};
 use crate::ui::paint::Painter;
+use crate::ui::stage::Answered;
 
 const MESSAGES_W: f32 = 640.0;
 const BACK_H: f32 = 48.0;
@@ -35,7 +36,7 @@ pub fn draw(p: &mut Painter, v: &View) {
     let headline_style = Style::new(Face::SerifDisplay, 76.0, pal.text)
         .tracking(-0.035)
         .line_height(0.98);
-    let (head, tail) = if v.form.talk.changing {
+    let (head, tail) = if v.form.changing() {
         ("Choose a ", "new password.")
     } else {
         ("One more ", "question.")
@@ -51,7 +52,7 @@ pub fn draw(p: &mut Painter, v: &View) {
 
     let message_style = sans(16.0, pal.text_secondary).line_height(1.5);
     let mut messages = Vec::new();
-    for (kind, text) in &v.form.talk.messages {
+    for (kind, text) in v.form.messages() {
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let (color, icon) = message_look(p, *kind);
             let indent = if icon.is_some() { 28.0 } else { 0.0 };
@@ -71,16 +72,24 @@ pub fn draw(p: &mut Painter, v: &View) {
 
     let field_label = sans(12.0, pal.text_secondary);
     let field_label_h = p.line_height(&field_label);
-    let fields = &v.form.talk.fields;
+    let fields = v.form.fields();
     let fields_h = fields.len() as f32 * (field_label_h + 10.0 + FIELD_H)
         + 18.0 * fields.len().saturating_sub(1) as f32;
 
-    let mut notes = Vec::new();
-    if let Some((kind, text)) = &v.form.notice {
-        notes.push((*kind, text.clone()));
+    // The error line, Caps Lock and what it waits for; the place of one line
+    // is there always.
+    let mut notes: Vec<Line> = v
+        .form
+        .notice
+        .iter()
+        .map(|(kind, text)| Line::Notice(*kind, text.clone()))
+        .collect();
+    notes.extend(waiting_lines(v));
+    if notes.is_empty() {
+        notes.push(Line::Room);
     }
-    let line_h = p.line_height(&sans(15.0, pal.text)).max(18.0);
-    let notes_h = (notes.len() + usize::from(v.form.caps_lock)) as f32 * (10.0 + line_h);
+    let note_heights = line_heights(p, &notes);
+    let notes_h: f32 = note_heights.iter().map(|h| 10.0 + h).sum();
 
     let mut form_h = headline.height + 28.0;
     if !messages.is_empty() {
@@ -155,75 +164,13 @@ pub fn draw(p: &mut Painter, v: &View) {
         }
         y += FIELD_H;
     }
-    for (kind, text) in &notes {
-        y += 10.0;
-        let (color, icon) = message_look(p, *kind);
-        notice_line(p, text, color, icon, y, line_h);
-        y += line_h;
-    }
-    if v.form.caps_lock {
-        y += 10.0;
-        notice_line(
-            p,
-            "Caps Lock is on.",
-            pal.warn,
-            Some(&icons::CAPS),
-            y,
-            line_h,
-        );
-        y += line_h;
-    }
-
-    let buttons_top = y + 28.0;
-    let label = p.lay(
-        &[(
-            if v.form.talk.changing {
-                "CHANGE AND LOG IN"
-            } else {
-                "LOG IN"
-            },
-            sans(13.0, pal.on_action).weight(600).tracking(0.1),
-        )],
-        None,
-        false,
-    );
-    let button_w = 34.0 + label.width + 34.0;
-    p.fill_box(FORM_X, buttons_top, button_w, 52.0, pal.action);
-    p.put(
-        &label,
-        FORM_X + 34.0,
-        buttons_top + (52.0 - label.height) / 2.0,
-    );
-    if v.form.focus == Focus::LogIn {
-        p.border_box(
-            FORM_X - 4.0,
-            buttons_top - 4.0,
-            button_w + 8.0,
-            60.0,
-            1.0,
-            pal.text,
-        );
-    }
-    p.hit(FORM_X, buttons_top, button_w, 52.0, Target::LogIn);
-
-    let cancel_x = FORM_X + button_w + 28.0;
-    let cancel = p.lay(&[("Cancel", sans(15.0, pal.text_secondary))], None, false);
-    p.put(
-        &cancel,
-        cancel_x,
-        buttons_top + (52.0 - cancel.height) / 2.0,
-    );
-    if v.form.focus == Focus::Cancel {
-        p.border(
-            cancel_x - 8.0,
-            buttons_top,
-            cancel.width + 16.0,
-            52.0,
-            1.0,
-            pal.accent,
-        );
-    }
-    p.hit(cancel_x, buttons_top, cancel.width, 52.0, Target::Cancel);
+    let y = draw_lines(p, &notes, &note_heights, y);
+    let label = if v.form.changing() {
+        "CHANGE AND LOG IN"
+    } else {
+        "LOG IN"
+    };
+    buttons(p, v, FORM_X, y + 28.0, 52.0, label);
 
     footer(p, v);
 }

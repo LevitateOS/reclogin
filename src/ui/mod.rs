@@ -5,3 +5,4 @@ pub mod form;
 pub mod osk;
 pub mod paint;
 pub mod screens;
+pub mod stage;

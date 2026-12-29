@@ -3,6 +3,7 @@
 //! 1920×1080 units; colours and names come from the brand and the state.
 
 use crate::protocol::{MessageKind, PowerAction, PromptKind, State};
+use crate::ui::stage::Stage;
 
 use super::{Clock, Target};
 use crate::ui::form::{Focus, Form, Row};
@@ -103,10 +104,15 @@ pub fn draw(p: &mut Painter, v: &View) {
 /// The right edge of the user list.
 const RIGHT_OF_LIST: f32 = LEFT + LIST_W;
 
-pub(super) enum Line {
+pub(crate) enum Line {
     Hint(String),
     Notice(MessageKind, String),
     Caps,
+    /// What the screen waits for ("Checking the password…").
+    Words(String),
+    /// Nothing: the place of a line that may come, so that nothing moves
+    /// when it does.
+    Room,
 }
 
 /// The colour and icon of a message: an error in the error style with the
@@ -125,39 +131,45 @@ pub(super) fn message_look(
 }
 
 /// Whether the field shows a failure (its border in the error colour).
-pub(super) fn failed(form: &Form) -> bool {
+pub(crate) fn failed(form: &Form) -> bool {
     matches!(form.notice, Some((MessageKind::Error, _)))
         || form
-            .talk
-            .messages
+            .messages()
             .iter()
             .any(|(kind, _)| *kind == MessageKind::Error)
 }
 
-/// The lines under the password field: PAM's messages of the last attempt,
-/// the error line and the Caps Lock warning when there are any (as in the
-/// wrong-password design), otherwise the layout hint.
-pub(super) fn form_lines(v: &View, hint: bool) -> Vec<Line> {
+/// The lines under the field (or above the button of a page without one):
+/// PAM's messages of the last attempt, the error line and the Caps Lock
+/// warning when there are any (as in the wrong-password design), what the
+/// screen waits for, otherwise the layout hint. There is always one, so a
+/// refused password or a wait moves nothing. Agent Pages draw the same lines.
+pub(crate) fn form_lines(v: &View, hint: bool) -> Vec<Line> {
     let mut lines = Vec::new();
-    for (kind, text) in &v.form.talk.messages {
+    let said = v.form.messages().iter().chain(&v.form.notice);
+    for (kind, text) in said {
         for part in text.lines().filter(|l| !l.trim().is_empty()) {
             lines.push(Line::Notice(*kind, part.to_string()));
         }
     }
-    if let Some((kind, text)) = &v.form.notice {
-        for part in text.lines().filter(|l| !l.trim().is_empty()) {
-            lines.push(Line::Notice(*kind, part.to_string()));
-        }
+    lines.extend(waiting_lines(v));
+    if lines.is_empty() {
+        lines.push(if hint {
+            Line::Hint(format!("Typed with the {} layout.", layout_label(v.state)))
+        } else {
+            Line::Room
+        });
     }
-    if v.form.caps_lock {
+    lines
+}
+
+/// The Caps Lock warning while there is typing, and the waiting words.
+pub(super) fn waiting_lines(v: &View) -> Vec<Line> {
+    let mut lines = Vec::new();
+    if v.form.caps_lock && v.form.stage.listens() {
         lines.push(Line::Caps);
     }
-    if hint && lines.is_empty() {
-        lines.push(Line::Hint(format!(
-            "Typed with the {} layout.",
-            layout_label(v.state)
-        )));
-    }
+    lines.extend(v.form.stage.words(v.state).map(Line::Words));
     lines
 }
 
@@ -330,7 +342,7 @@ pub(super) fn password_field(p: &mut Painter, v: &View, top: f32) {
     let pal = p.palette();
     let focused = v.form.focus == Focus::Password;
     let failed = failed(v.form);
-    let visible = matches!(v.form.talk.asking, Some((_, PromptKind::Visible)));
+    let visible = v.form.asking() == Some(PromptKind::Visible);
     p.fill_box(FORM_X, top, FIELD_W, FIELD_H, pal.surface_sunken);
     let (border_w, border_c) = if failed {
         (2.0, pal.bad)
@@ -453,13 +465,17 @@ pub(super) fn footer(p: &mut Painter, v: &View) {
         .map(|(_, label, _)| 30.0 + p.lay(&[(label, style)], None, false).width)
         .collect();
     let total: f32 = widths.iter().sum::<f32>() + 34.0 * widths.len().saturating_sub(1) as f32;
+    // Not while a login is checked or something ends: drawn quieter then.
+    let listens = v.form.stage.listens();
     let mut x = RIGHT - total;
     for ((icon, label, action), w) in actions.into_iter().zip(widths) {
         // The action the question is about is marked (the design's
         // "Shut down" lit and underlined in the accent).
-        let marked = v.form.question == Some(action);
+        let marked = v.form.question() == Some(action);
         let own = if marked {
             style.with_color(pal.text)
+        } else if !listens {
+            style.with_color(pal.text_muted)
         } else {
             style
         };
@@ -470,7 +486,9 @@ pub(super) fn footer(p: &mut Painter, v: &View) {
         if v.form.focus == Focus::Power(action) {
             p.border(x - 8.0, row_top, w + 16.0, 44.0, 1.0, pal.accent);
         }
-        p.hit(x, row_top, w, 44.0, Target::Power(action));
+        if listens {
+            p.hit(x, row_top, w, 44.0, Target::Power(action));
+        }
         x += w + 34.0;
     }
 }
@@ -658,23 +676,73 @@ pub(super) struct Menu {
     row_top: f32,
 }
 
-/// The main button, and beside it the session picker (only when there is a
+/// The buttons beside or under the field, `h` high, for what the screen is
+/// doing. S1 and S4: the main button (S4 with "Cancel" beside it). S2: the
+/// main button drawn quiet, because it waits, and "Cancel". S3 and S5:
+/// "Cancel" in its place. S6 to S9: the place stays empty. Returns where the
+/// next thing in the row may start.
+pub(super) fn buttons(p: &mut Painter, v: &View, x: f32, top: f32, h: f32, label: &str) -> f32 {
+    let pal = p.palette();
+    let style = Style::new(Face::Sans, 13.0, pal.text)
+        .weight(600)
+        .tracking(0.1);
+    // How the main button is drawn, and whether a quiet "Cancel" is beside it.
+    let (waits, beside) = match &v.form.stage {
+        Stage::Ready => (false, false),
+        Stage::Asked { .. } => (false, true),
+        Stage::Auto { .. } => (true, true),
+        Stage::Checking { .. } | Stage::Starting { .. } => {
+            let cancel = p.lay(&[("CANCEL", style)], None, false);
+            let w = 1.0 + 28.0 + cancel.width + 28.0 + 1.0;
+            p.border_box(x, top, w, h, 1.0, pal.accent);
+            p.put(&cancel, x + 29.0, top + (h - cancel.height) / 2.0);
+            if v.form.focus == Focus::Cancel {
+                p.border_box(x - 4.0, top - 4.0, w + 8.0, h + 8.0, 1.0, pal.text);
+            }
+            p.hit(x, top, w, h, Target::Cancel);
+            return x + w + 28.0;
+        }
+        Stage::Cancelling { .. }
+        | Stage::Returning { .. }
+        | Stage::EndingGuest { .. }
+        | Stage::GoingDown { .. } => return x,
+    };
+    let color = if waits { pal.text_muted } else { pal.on_action };
+    let button = p.lay(&[(label, style.with_color(color))], None, false);
+    let w = 34.0 + button.width + 34.0;
+    if waits {
+        p.border_box(x, top, w, h, 1.0, pal.rule);
+    } else {
+        p.fill_box(x, top, w, h, pal.action);
+    }
+    p.put(&button, x + 34.0, top + (h - button.height) / 2.0);
+    if v.form.focus == Focus::LogIn {
+        p.border_box(x - 4.0, top - 4.0, w + 8.0, h + 8.0, 1.0, pal.text);
+    }
+    p.hit(x, top, w, h, Target::LogIn);
+    let next = x + w + 28.0;
+    if !beside {
+        return next;
+    }
+    let cancel = p.lay(
+        &[("Cancel", Style::new(Face::Sans, 15.0, pal.text_secondary))],
+        None,
+        false,
+    );
+    p.put(&cancel, next, top + (h - cancel.height) / 2.0);
+    if v.form.focus == Focus::Cancel {
+        p.border(next - 8.0, top, cancel.width + 16.0, h, 1.0, pal.accent);
+    }
+    p.hit(next, top, cancel.width, h, Target::Cancel);
+    next + cancel.width + 28.0
+}
+
+/// The buttons, and beside them the session picker (only when there is a
 /// choice of sessions). `top` is the row's top; the row is 52 high.
 pub(super) fn action_row(p: &mut Painter, v: &View, top: f32, label: &str) -> Option<Menu> {
     let pal = p.palette();
     let sans = |size: f32, color| Style::new(Face::Sans, size, color);
-    let button = p.lay(
-        &[(label, sans(13.0, pal.on_action).weight(600).tracking(0.1))],
-        None,
-        false,
-    );
-    let button_w = 34.0 + button.width + 34.0;
-    p.fill_box(FORM_X, top, button_w, 52.0, pal.action);
-    p.put(&button, FORM_X + 34.0, top + (52.0 - button.height) / 2.0);
-    if v.form.focus == Focus::LogIn {
-        p.border_box(FORM_X - 4.0, top - 4.0, button_w + 8.0, 60.0, 1.0, pal.text);
-    }
-    p.hit(FORM_X, top, button_w, 52.0, Target::LogIn);
+    let x = buttons(p, v, FORM_X, top, 52.0, label);
 
     if !v.form.picker(v.state) {
         return None;
@@ -684,8 +752,7 @@ pub(super) fn action_row(p: &mut Painter, v: &View, top: f32, label: &str) -> Op
         .session
         .as_ref()
         .and_then(|id| v.state.sessions.iter().find(|s| &s.id == id))?;
-    let open = v.form.menu.is_some();
-    let x = FORM_X + button_w + 28.0;
+    let open = v.form.menu().is_some();
     let center = top + 26.0;
     let label = p.lay(&[("Session", sans(15.0, pal.text_muted))], None, false);
     p.put(&label, x, center - label.height / 2.0);
@@ -722,7 +789,7 @@ pub(super) fn action_row(p: &mut Painter, v: &View, top: f32, label: &str) -> Op
 /// (`AcornOtherUser.dc.html`): "Installed desktops", then each session; the
 /// one in use is ticked, the highlighted one has the lighter ground.
 pub(super) fn session_menu(p: &mut Painter, v: &View, menu: Menu) {
-    let Some(highlight) = v.form.menu else {
+    let Some(highlight) = v.form.menu() else {
         return;
     };
     let pal = p.palette();
@@ -823,18 +890,14 @@ fn layout_switcher(p: &mut Painter, v: &View, style: Style, x: f32, center: f32)
     at - x
 }
 
-/// The height of each line under a field.
+/// The height of each line under a field: the same for every kind, so that
+/// one taking the place of another moves nothing.
 pub(super) fn line_heights(p: &Painter, lines: &[Line]) -> Vec<f32> {
     let pal = p.palette();
-    lines
-        .iter()
-        .map(|line| match line {
-            Line::Hint(_) => p.line_height(&Style::new(Face::Sans, 13.0, pal.text_muted)),
-            _ => p
-                .line_height(&Style::new(Face::Sans, 15.0, pal.text))
-                .max(18.0),
-        })
-        .collect()
+    let height = p
+        .line_height(&Style::new(Face::Sans, 15.0, pal.text))
+        .max(18.0);
+    vec![height; lines.len()]
 }
 
 /// Draw the lines under a field, each 10 below the one before, starting at
@@ -845,13 +908,12 @@ pub(super) fn draw_lines(p: &mut Painter, lines: &[Line], heights: &[f32], mut y
         y += 10.0;
         match line {
             Line::Hint(text) => {
-                p.text(
-                    text,
-                    Style::new(Face::Sans, 13.0, pal.text_muted),
-                    FORM_X,
-                    y,
-                );
+                let style = Style::new(Face::Sans, 13.0, pal.text_muted);
+                let laid = p.lay(&[(text, style)], None, false);
+                p.put(&laid, FORM_X, y + (h - laid.height) / 2.0);
             }
+            Line::Words(text) => notice_line(p, text, pal.text, None, y, h),
+            Line::Room => {}
             Line::Notice(kind, text) => {
                 let (color, icon) = message_look(p, *kind);
                 notice_line(p, text, color, icon, y, h);

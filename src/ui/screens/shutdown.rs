@@ -156,7 +156,7 @@ pub fn draw(p: &mut Painter, v: &View, action: PowerAction) {
 fn who_text(v: &View) -> String {
     let names: Vec<String> = v
         .form
-        .question_people
+        .question_people()
         .iter()
         .map(|person| {
             let name = v

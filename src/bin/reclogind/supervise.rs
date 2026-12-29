@@ -51,9 +51,11 @@ use reclogin::config::Config;
 use reclogin::log;
 use reclogin::protocol::{ToGreeter, GREETER_EXIT_NO_MODE, GREETER_EXIT_NO_SCREEN, VERSION};
 
+use crate::attempt::SCREEN_AGAIN;
 use crate::console::{self, Console};
 use crate::display::Display;
-use crate::greeter::{self, Greeter};
+use crate::greeter::{self, Greeter, Program};
+use crate::holder::Holder;
 use crate::inputs::Inputs;
 use crate::{Daemon, Next, WHO};
 
@@ -85,10 +87,6 @@ pub struct Supervisor {
     /// failure. Set through [`Supervisor::stopping`] by whoever stops the
     /// greeter. Any other greeter, however it was started, is supervised.
     stopped: Option<u32>,
-    /// The greeter was started while the login console was not shown: it
-    /// has `hello` and waits for the display and the state, which
-    /// [`Daemon::finish_handshake`] sends when the console is shown again.
-    pub handshake_pending: bool,
     /// Counts greeters started, so that a loop can tell that the greeter
     /// (and its socket) was replaced under it.
     pub generation: u64,
@@ -107,7 +105,6 @@ impl Supervisor {
             failures: VecDeque::new(),
             missing: None,
             stopped: None,
-            handshake_pending: false,
             generation: 0,
             view: Default::default(),
         }
@@ -151,7 +148,8 @@ impl Supervisor {
     }
 
     /// Start one greeter and send it what it needs first: `hello`, and when
-    /// the console is shown also the display and the state.
+    /// the console is shown also the display and the state. Else it waits for
+    /// those (`Program::Waiting`) until the console is.
     fn launch(&mut self, display: &Display, shown: bool) -> Result<Greeter, String> {
         let mut greeter = greeter::start(&self.program, &self.account).map_err(|e| {
             let text = format!("{e:#}");
@@ -160,7 +158,6 @@ impl Supervisor {
         })?;
         self.missing = None;
         self.stopped = None;
-        self.handshake_pending = false;
         let sent = greeter
             .send(
                 &ToGreeter::Hello {
@@ -168,6 +165,7 @@ impl Supervisor {
                     brand_dir: self.brand_dir.clone(),
                     page_dir: Some(PathBuf::from(reclogin::page::SYSTEM_PAGE_DIR)),
                     user_pages_dir: Some(PathBuf::from(reclogin::page::USER_PAGES_DIR)),
+                    first_attempt: first_attempt(self.generation + 1),
                 },
                 &[],
             )
@@ -175,7 +173,6 @@ impl Supervisor {
                 if shown {
                     self.send_display_and_state(&mut greeter, display)
                 } else {
-                    self.handshake_pending = true;
                     Ok(())
                 }
             });
@@ -231,6 +228,12 @@ impl Supervisor {
     }
 }
 
+/// The attempts the greeter of `generation` starts: its own row of numbers,
+/// so that no answer to the one before it is taken for one to it.
+fn first_attempt(generation: u64) -> u64 {
+    (generation << 32) | 1
+}
+
 impl Daemon {
     /// The greeter exited, closed its socket or cannot be reached. Unless
     /// reclogind made it go, or it went for want of a screen, that is a
@@ -256,7 +259,7 @@ impl Daemon {
         if code == Some(GREETER_EXIT_NO_SCREEN.into()) || (no_mode && !self.display.has_screen()) {
             // Not a failure. One started while the console was not shown
             // says so when it gets the display.
-            if self.shown {
+            if self.holder.is_login() {
                 self.wait_for_screen();
             }
             return match self.supervisor.launch_until_up(&self.display, false) {
@@ -278,9 +281,14 @@ impl Daemon {
         if let Some(reason) = self.supervisor.record(&what) {
             self.give_up(&reason);
         }
+        // Someone may have been looking at it, or typing: the next one says
+        // why it is empty.
+        if self.greeter.program == Program::Ready {
+            self.keep_notice(SCREEN_AGAIN.into());
+        }
         // The device itself went (the graphics driver took over from the
         // firmware's framebuffer): a new greeter on it would fail the same way.
-        if self.shown && self.display.gone() {
+        if self.holder.is_login() && self.display.gone() {
             match Display::open_waiting() {
                 Ok(display) => {
                     log(
@@ -295,10 +303,11 @@ impl Daemon {
                 Err(e) => log(WHO, format_args!("{} is gone: {e:#}", self.display.path)),
             }
         }
-        match self.supervisor.launch_until_up(&self.display, self.shown) {
+        let shown = self.holder.is_login();
+        match self.supervisor.launch_until_up(&self.display, shown) {
             Ok(greeter) => {
                 self.greeter = greeter;
-                Next::Continue
+                self.login_after_handshake()
             }
             Err(reason) => self.give_up(&reason),
         }
@@ -307,7 +316,6 @@ impl Daemon {
     /// The login console is shown again and the greeter, started while it
     /// was not, still waits for the display and the state.
     pub(crate) fn finish_handshake(&mut self) -> Next {
-        self.supervisor.handshake_pending = false;
         match self
             .supervisor
             .send_display_and_state(&mut self.greeter, &self.display)
@@ -323,6 +331,12 @@ impl Daemon {
         self.supervisor.stopping(self.greeter.child.id());
         let _ = self.greeter.child.kill();
         let _ = self.greeter.child.wait();
+        self.greeter.program = Program::None;
+        log(
+            WHO,
+            format_args!("giving up; the screen was: {}", self.holder.name()),
+        );
+        self.holder = Holder::GaveUp;
         let missing = self.supervisor.missing().map(str::to_string);
         give_up(
             &mut self.console,

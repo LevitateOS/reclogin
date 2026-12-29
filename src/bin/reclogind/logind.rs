@@ -20,10 +20,12 @@
 //!   user's newest session on `seat0`; once it says so, the greeter is
 //!   paused and the display given up exactly as at a session start
 //!   ([`Daemon::release_display`], the same steps as when the kernel asks
-//!   for the console). The console comes back the usual way (`SIGUSR2`),
-//!   and the paused greeter is resumed.
+//!   for the console). The greeter is answered when the login console has
+//!   been left, or five seconds later that it was not (`holder.rs`, H4). The
+//!   console comes back the usual way (`SIGUSR2`), and the paused greeter is
+//!   resumed.
 //! - **Who counts where**: the logged-in marks of the list, returning, and
-//!   the foreground session use only sessions on `seat0` with a console
+//!   the session watched in front use only sessions on `seat0` with a console
 //!   ([`View::local`]); the power question names everyone with a session.
 //! - **Power** ([`Daemon::on_power`]): refused unless the service allows
 //!   it. A restart or shut down while people are logged in is a question
@@ -33,7 +35,7 @@
 //!   whatever the greeter says. An accepted restart or shut down that has
 //!   not happened 90 seconds later is given up, and the greeter is told.
 //! - **Not stealing the display**: see [`Service::start`] and
-//!   [`Daemon::view_changed`] (the foreground session).
+//!   [`Daemon::view_changed`] (the session in front).
 
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
@@ -46,7 +48,8 @@ use reclogin::protocol::{Framed, LoggedIn, Power, PowerAction, ToGreeter};
 use reclogin::wire::Channel;
 use serde::{Deserialize, Serialize};
 
-use crate::{console, Daemon, Next, WHO};
+use crate::holder::Holder;
+use crate::{Daemon, Next, WHO};
 
 /// The hidden switch that makes `reclogind` the login-service helper.
 pub const SWITCH: &str = "--login-service";
@@ -63,9 +66,6 @@ const FIRST_REPORT: Duration = Duration::from_secs(2);
 const LIVED_WELL: Duration = Duration::from_secs(60);
 const BACK_OFF_LEAST: Duration = Duration::from_secs(1);
 const BACK_OFF_MOST: Duration = Duration::from_secs(30);
-/// After a return was accepted: how long the login console may stay shown
-/// before the greeter takes the display back.
-const RETURN_WITHIN: Duration = Duration::from_secs(5);
 /// How long the helper has to answer a request.
 const ANSWER_WITHIN: Duration = Duration::from_secs(15);
 /// How long a `confirmed: true` may follow its question.
@@ -251,8 +251,16 @@ impl Helper {
 
 /// The request waiting for the helper's `done`. One at a time.
 enum Pending {
-    Activate { request: u64, console: u32 },
-    Power { request: u64, action: PowerAction },
+    /// `attempt`: the greeter's, waiting for its answer.
+    Activate {
+        request: u64,
+        console: u32,
+        attempt: u64,
+    },
+    Power {
+        request: u64,
+        action: PowerAction,
+    },
 }
 
 /// The power question reclogind sent: for which action, when, and who was
@@ -288,14 +296,9 @@ pub struct Service {
     pending_since: Option<Instant>,
     /// The last power question sent to the greeter.
     asked: Option<Asked>,
-    /// The console of a user session that is the one shown while the login
-    /// console is not: one returned to, or the one that was shown when
-    /// reclogind started. When that session ends and nothing else is shown,
-    /// the login console is shown.
-    pub foreground: Option<u32>,
-    /// After a return was accepted: when to check that the login console is
-    /// no longer the one shown.
-    returning: Option<Instant>,
+    /// The guest's session was asked to end by this attempt, and by when it
+    /// must have (`guest.rs`).
+    pub guest_ending: Option<(u64, Instant)>,
     /// A restart or shut down went through, at this moment: nothing more
     /// is asked until it happens or [`GOING_DOWN_WITHIN`] has passed.
     going_down: Option<(PowerAction, Instant)>,
@@ -304,6 +307,11 @@ pub struct Service {
 }
 
 impl Service {
+    /// The restart or shut down that went through and is waited for.
+    pub fn going_down(&self) -> Option<PowerAction> {
+        self.going_down.map(|(action, _)| action)
+    }
+
     pub fn new() -> Service {
         Service {
             helper: None,
@@ -314,8 +322,7 @@ impl Service {
             pending: None,
             pending_since: None,
             asked: None,
-            foreground: None,
-            returning: None,
+            guest_ending: None,
             going_down: None,
             paused: false,
         }
@@ -404,7 +411,7 @@ impl Service {
             at = self.restart_at;
         }
         let timers = [
-            self.returning,
+            self.guest_ending.map(|(_, until)| until),
             self.pending_since.map(|t| t + ANSWER_WITHIN),
             self.going_down.map(|(_, t)| t + GOING_DOWN_WITHIN),
         ];
@@ -602,8 +609,8 @@ impl Daemon {
     }
 
     /// The timed part, on every turn of the main loop: a helper that
-    /// exited is noted and started again after its back-off; a return that
-    /// was accepted but did not take the display away is undone.
+    /// exited is noted and started again after its back-off; a restart that
+    /// does not happen and a guest session that does not end are given up.
     pub(crate) fn logind_tick(&mut self) -> Next {
         if self.logind.exited() {
             if let Next::Stop = self.logind_lost() {
@@ -653,24 +660,7 @@ impl Daemon {
         if self.logind.helper.is_none() && self.logind.restart_at.is_some_and(|t| now >= t) {
             self.logind.spawn();
         }
-        if self.logind.returning.is_some_and(|t| now >= t) {
-            self.logind.returning = None;
-            self.logind.foreground = None;
-            if !self.shown && console::active_console() == Some(self.console.number) {
-                log(
-                    WHO,
-                    "the session did not come to the front; the login screen stays",
-                );
-                if let Next::Stop = self.retake_display() {
-                    return Next::Stop;
-                }
-                return self.send(&ToGreeter::AuthResult {
-                    ok: false,
-                    text: "The session did not come to the front.".into(),
-                });
-            }
-        }
-        Next::Continue
+        self.guest_gone()
     }
 
     /// A session is over: the paused helper reads again, and its report is
@@ -710,14 +700,6 @@ impl Daemon {
         Next::Continue
     }
 
-    /// The login console is shown again (`SIGUSR2`): nothing is being
-    /// returned to or waited for, and the list is read again.
-    pub(crate) fn logind_shown(&mut self) {
-        self.logind.foreground = None;
-        self.logind.returning = None;
-        self.logind.refresh();
-    }
-
     /// The helper is gone: no marks and no power actions until it is back;
     /// a request waiting for it fails.
     fn logind_lost(&mut self) -> Next {
@@ -736,10 +718,10 @@ impl Daemon {
     }
 
     /// The view changed: reclogind's copy for new greeters, the greeter
-    /// itself, and the foreground session.
+    /// itself, and the session in front.
     fn view_changed(&mut self) -> Next {
         self.supervisor.view = self.logind.view.clone();
-        if !self.login.greeter_away() && !self.supervisor.handshake_pending {
+        if self.greeter.listens() {
             // A paused greeter takes the new state too; it draws it when
             // shown. A greeter started while the console was not shown gets
             // a fresh state with its display (`finish_handshake`).
@@ -752,19 +734,18 @@ impl Daemon {
         // ended, and the login console is not shown: if nothing else took
         // its place, the login console is shown. A person on another
         // console (a text login, say) is left where they are.
-        // While waiting for a screen (`waiting.rs`) there is none to show.
-        if let Some(shown) = self.logind.foreground.filter(|_| self.waiting.is_none()) {
+        if let Holder::Elsewhere { front: Some(front) } = self.holder {
             let view = &self.logind.view;
-            if view.available && !view.local().any(|s| s.console == shown) {
-                self.logind.foreground = None;
-                if !self.shown
-                    && !self.login.greeter_away()
-                    && console::active_console() == Some(shown)
-                {
+            if view.available && !view.local().any(|s| s.console == front) {
+                let (next, ask) = self
+                    .holder
+                    .front_ended(self.console.active(), Instant::now());
+                self.holder = next;
+                if ask {
                     log(
                         WHO,
                         format_args!(
-                            "the session on console {shown} ended; showing the login console"
+                            "the session on console {front} ended; showing the login console"
                         ),
                     );
                     if let Err(e) = self.console.switch_to(self.console.number) {
@@ -773,14 +754,14 @@ impl Daemon {
                 }
             }
         }
-        Next::Continue
+        self.guest_gone()
     }
 
     /// The greeter paused, the inputs revoked and the display given up:
     /// what happens when the kernel asks for the console, and when a
-    /// session is returned to.
-    pub(crate) fn release_display(&mut self) {
-        self.shown = false;
+    /// session is returned to. `next` has the screen from here on.
+    pub(crate) fn release_display(&mut self, next: Holder) {
+        self.holder = next;
         self.greeter.stop_pinging();
         self.inputs.revoke_all();
         self.display.give_up();
@@ -789,26 +770,33 @@ impl Daemon {
 
     /// The display taken back and the paused greeter resumed, when the
     /// login console is the one shown (`console.rs`).
-    fn retake_display(&mut self) -> Next {
-        if self.shown
-            || self.waiting.is_some()
-            || !self.console.is_shown()
-            || self.login.greeter_away()
-        {
-            return Next::Continue;
+    pub(crate) fn retake_display(&mut self) -> Next {
+        match self.holder {
+            Holder::Elsewhere { .. } | Holder::HandingOver { .. } | Holder::ComingBack { .. }
+                if self.console.is_shown() =>
+            {
+                self.show_greeter()
+            }
+            Holder::Login
+            | Holder::Session { .. }
+            | Holder::Elsewhere { .. }
+            | Holder::HandingOver { .. }
+            | Holder::ComingBack { .. }
+            | Holder::NoMonitor { .. }
+            | Holder::GaveUp => Next::Continue,
         }
-        self.show_greeter()
+    }
+
+    /// Whether a session is being brought to the front.
+    pub(crate) fn returning(&self) -> bool {
+        matches!(self.logind.pending, Some(Pending::Activate { .. }))
+            || matches!(self.holder, Holder::HandingOver { .. })
     }
 
     /// `return_to { user }`: bring the user's session to the front.
-    pub(crate) fn on_return_to(&mut self, user: String) -> Next {
-        let refuse = |this: &mut Daemon, text: &str| {
-            this.send(&ToGreeter::AuthResult {
-                ok: false,
-                text: text.into(),
-            })
-        };
-        if self.login.worker_busy() {
+    pub(crate) fn on_return_to(&mut self, attempt: u64, user: String) -> Next {
+        let refuse = |this: &mut Daemon, text: &str| this.refuse(attempt, text);
+        if self.login.progress.busy() {
             return refuse(self, TRY_AGAIN);
         }
         if !self.logind.view.available {
@@ -830,6 +818,7 @@ impl Daemon {
         self.logind.pending = Some(Pending::Activate {
             request,
             console: session.console,
+            attempt,
         });
         self.logind.pending_since = Some(Instant::now());
         let sent = self.logind.send(&ToHelper::Activate {
@@ -929,21 +918,27 @@ impl Daemon {
             return self.request_failed(pending, &reason);
         }
         match pending {
-            Pending::Activate { console, .. } => {
+            Pending::Activate {
+                console, attempt, ..
+            } => {
                 // The session's console comes to the front; the display goes
                 // with it as at a session start. The kernel may have asked
-                // for the console already: then this does nothing again.
-                self.logind.foreground = Some(console);
-                self.logind.returning = Some(Instant::now() + RETURN_WITHIN);
-                let ok = self.send(&ToGreeter::AuthResult {
-                    ok: true,
-                    text: String::new(),
-                });
-                if let Next::Stop = ok {
-                    return Next::Stop;
+                // for the console already: then it is given up, and the
+                // screen is answered at once. Else it is answered when the
+                // console is left, or after five seconds (`console.rs`).
+                let ours = self.holder.is_login();
+                let (next, handed) = self.holder.accepted(console, attempt, Instant::now());
+                if ours {
+                    self.release_display(next);
+                } else {
+                    self.holder = next;
                 }
-                if self.shown {
-                    self.release_display();
+                if handed {
+                    return self.send(&ToGreeter::AuthResult {
+                        attempt,
+                        ok: true,
+                        text: String::new(),
+                    });
                 }
                 Next::Continue
             }
@@ -951,6 +946,12 @@ impl Daemon {
                 log(WHO, format_args!("the login service will {}", verb(action)));
                 if action != PowerAction::Sleep {
                     self.logind.going_down = Some((action, Instant::now()));
+                    if let Next::Stop = self.send(&ToGreeter::GoingDown { action }) {
+                        return Next::Stop;
+                    }
+                    // The screen shows nothing else now: a login it would
+                    // have to answer is ended.
+                    return self.login_going_down();
                 }
                 Next::Continue
             }
@@ -961,22 +962,18 @@ impl Daemon {
     /// greeter hears why, and a display already given up is taken back.
     fn request_failed(&mut self, pending: Pending, reason: &str) -> Next {
         match pending {
-            Pending::Activate { .. } => {
+            Pending::Activate { attempt, .. } => {
                 log(
                     WHO,
                     format_args!("returning to the session failed: {reason}"),
                 );
-                self.logind.foreground = None;
-                self.logind.returning = None;
-                if !self.shown && console::active_console() == Some(self.console.number) {
-                    if let Next::Stop = self.retake_display() {
-                        return Next::Stop;
-                    }
+                if let Next::Stop = self.retake_display() {
+                    return Next::Stop;
                 }
-                self.send(&ToGreeter::AuthResult {
-                    ok: false,
-                    text: format!("The session could not be brought to the front. {reason}"),
-                })
+                self.refuse(
+                    attempt,
+                    &format!("The session could not be brought to the front. {reason}"),
+                )
             }
             Pending::Power { action, .. } => {
                 log(WHO, format_args!("{} failed: {reason}", verb(action)));

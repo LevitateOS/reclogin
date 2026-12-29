@@ -99,6 +99,10 @@ library itself through a folder holding a `libinput.so` link to
 
 ## Logging in
 
+What the person sees, how far a login is and who has the screen are three
+small state machines, each with one state at a time. Every state, what it says
+and what may follow it is in `states.md`; this file says how the work is done.
+
 One login at a time. For each one reclogind starts itself again as a
 **session worker** (`reclogind --session-worker`, `src/bin/reclogind/worker.rs`):
 a separate single-threaded root process with its end of a private socket
@@ -139,7 +143,11 @@ development files.
 ### What a login does, step by step
 
 1. The greeter sends `choose_session` (if a session is chosen) and
-   `begin {who}`, and keeps the typed password. reclogind checks the person
+   `begin {attempt, who}`, and keeps the typed password. `attempt` is its own
+   number for this login, one higher each time, from the `first_attempt` of
+   `hello`, which no greeter before it used; everything reclogind says about
+   the login carries it (the automatic login is attempt 0), and what is about
+   another attempt changes nothing on the screen. reclogind checks the person
    (a listed user must be in the list; a typed name may be any account,
    root included, except `guest`; the guest: see "The guest") and the session (installed; else
    the first one), chooses the session's console (the first one after the
@@ -148,7 +156,8 @@ development files.
    worker has not exited, and for one second after a failed or cancelled
    attempt, `begin` is answered with the message "Try again in a moment."
    and `auth_result {ok: false}` instead. Every `begin` gets exactly one
-   `auth_result`.
+   `auth_result`. Once PAM accepted the person the greeter gets
+   `accepted {attempt}` and says "Starting the desktop…".
 2. The worker reads the session file. An X session is refused here with
    "No X server is installed." when there is neither `/usr/bin/X` nor
    `Xorg` on the path (see "X sessions" below).
@@ -211,7 +220,12 @@ development files.
 10. When the worker has exited, reclogind starts a fresh greeter through
     the supervisor and shows console 7. A desktop that never ran, or whose
     process ended with status 126 or 127, gets "The session could not be
-    started." on that screen. The last user and their session
+    started." on that screen; one that ended with an error (a status that is
+    not 0, or a signal) within ten seconds of its start, "The desktop stopped
+    right after it started."; one whose worker went away, "The desktop was
+    ended, because the program behind it stopped." Such a line about no
+    attempt of the greeter's is a `notice`, kept until a greeter has its
+    display and state; it erases nothing that is typed. The last user and their session
     (`last.rs`) were written at `started`.
 
 `cancel` from the greeter, a greeter replaced in the middle of a
@@ -230,10 +244,12 @@ A worker that has not exited fifteen seconds after being asked (or a minute
 after its desktop ended) is logged loudly and killed, except while it is in
 a step it announced with `hold`, which holds the kill off for up to two
 minutes (fifteen seconds again after the step), and reclogind gives its console back
-itself (text mode, hang-up, root, `tty`, 0620). The greeter sends `cancel` at most
+itself (text mode, hang-up, root, `tty`, 0620). The greeter sends `cancel {attempt}` at most
 once per attempt, then shows "Cancelling…" and stays busy, sending no
 `begin`, until that `auth_result` (or the attempt's own, if it crossed the
 cancel) arrives; questions and messages that arrive meanwhile are dropped.
+After a greeter was replaced, the new one says "The login screen had to start
+again."
 
 A worker that goes away while its desktop starts or runs (it crashed, was
 killed) leaves the desktop to reclogind: it ends the desktop's and the X
@@ -373,6 +389,13 @@ is chosen, typed and focused, the screens (`screens/`) only draw it.
 | Guest (`prompt.rs`) | the Guest row is chosen: the text and "Start guest session"; the button sends `begin {guest}` | `state-acornos-guest.json` |
 | Return (`prompt.rs`) | a logged-in user is chosen: the text and "Return to ...'s desktop"; the button sends `return_to {user}` | `state-levitateos-return.json`, `state-levitateos-return-refused.json` |
 
+While a screen waits it says what for, in the line under the field or above
+the button: "Checking the password…", "Starting the desktop…" and the others
+of `states.md`, with Cancel where there is something to cancel. `Form::shown`
+(`form.rs`) says which screen it is, for the built-in screens and for Agent
+Pages; the sample key `state` (`auto`, `checking`, `starting`, `cancelling`,
+`returning`, `ending-guest`, `restarting`, `shutting-down`) draws one.
+
 For returning and the power question see "Other people and power". The return screen
 adds "Session Plasma (Wayland), running since 19:10" from
 `State::running`; a failed return shows under the button as an error line.
@@ -440,7 +463,7 @@ helper; it reads again 150 ms after the last one, on `refresh`, and every
 five seconds whatever happens. A report is sent only when it changed. The
 sessions reported are every session of class `user` whose state is not
 `closing`, on any seat or on none (logged in over the network: `Remote`).
-The logged-in marks of the list, returning and the foreground session use
+The logged-in marks of the list, returning and the session watched in front use
 only those on `seat0` with a console of their own; the power question names
 everyone with a session (remote ones marked as such). A request the helper
 does not answer within 15 seconds fails for the greeter, and the helper is
@@ -467,12 +490,13 @@ session reclogind started ended, the login service is asked again, and
 `return_to_login` waits for that report (at most two seconds) before it
 decides which console to show and gives the new greeter its state.
 
-**Returning.** `return_to {user}`: `reclogind` picks the user's newest
+**Returning.** `return_to {attempt, user}`: `reclogind` picks the user's newest
 session on `seat0` and asks the helper for `ActivateSession`. When that
-succeeds the greeter gets `auth_result {ok: true}` and `pause`, the inputs
+succeeds the greeter gets `pause`, the inputs
 are revoked and the display is given up (`Daemon::release_display`, the same
 steps as when the kernel asks for the console, which may have come first;
-doing it twice is harmless). The console comes back the usual way
+then it is not done again), and once the login console has been left
+`auth_result {ok: true}`. The console comes back the usual way
 (`SIGUSR2`): the paused greeter gets `resume` and a fresh read. If the
 service refuses, the greeter gets `auth_result {ok: false}` with "The
 session could not be brought to the front." and the service's reason. If the
@@ -487,7 +511,9 @@ people}` (who is logged in, remote ones marked), and `confirmed: true` is
 honoured only for that action, within a minute of that question, and only
 while nobody has logged in since; otherwise it asks again, whatever the
 greeter sends. An accepted Restart or Shut down that has not happened 90
-seconds later is given up and the greeter told. The greeter shows the
+seconds later is given up and the greeter told. When it is accepted the
+greeter gets `going_down {action}` and says "Restarting…" or "Shutting
+down…"; a login it was waiting for is ended. The greeter shows the
 question screen (`screens/shutdown.rs`, `AcornShutDown.dc.html`): "Shut down for
 everyone?" or "Restart for everyone?", who is logged in, "... anyway"
 (sends `confirmed: true`) and "Cancel", the footer action marked. Sleep asks
@@ -511,7 +537,7 @@ signal) *without* showing it and without becoming the display's master, and
 starts the greeter paused, as after a session start: the display and state
 go to it when console 7 is shown (someone switches to it), and when that
 session ends while its console is still the one shown and nothing else is,
-`reclogind` shows console 7 (`Service::foreground`). The same rule serves a
+`reclogind` shows console 7 (`Holder::Elsewhere`). The same rule serves a
 session returned to, and a desktop switched to from console 7. A person on
 another console is left there. When
 `reclogind` stops, its restore (and the last-resort restore) shows the
@@ -757,6 +783,8 @@ ends the login screen appears, as after any logout.
 4. The session: `autologin_session` when installed; else the session that
    user used last (`/var/lib/reclogin/last.json`) when installed; else the
    first installed. None installed: refused.
+   Until it has started or failed the screen says "Logging in ...
+   automatically" (`auto_login {user}`), can be used, and has a Cancel button.
 5. `Daemon::start_login` (`login.rs`), the code `begin` ends with (console,
    worker), with the entry marked `Entry::Automatic`: the worker is sent
    `start_auto` instead of `start`. A greeter replaced meanwhile does not end
@@ -772,8 +800,9 @@ ends the login screen appears, as after any logout.
    did not work." and the reason ("That account is not on the list of users,
    so it cannot log in this way.", "The account was refused.", "The chosen
    session is no longer installed.", the session's own refusals, ...). It
-   comes as `auth_result` with `ok: false`, prefixed by `Entry::line`, also
-   for the worker's own `failed`. After the session, or after the failure,
+   comes as a `notice` when nothing was started, else as the `auth_result` of
+   attempt 0, prefixed by `Entry::line`, also for the worker's own `failed`.
+   What somebody typed meanwhile stays. After the session, or after the failure,
    nothing logs in again.
 
 ### Why it is not a way around the password
@@ -825,9 +854,10 @@ the default software set.
   starts), the session line, and under the button a quiet underlined "End
   the guest session". That one sends the new message `ToDaemon::EndGuest`;
   `Daemon::on_end_guest` (`guest.rs`) calls `guest::end_running_session()`
-  and answers `auth_result` (`ok: true` when the worker was asked to end,
-  else the reason); the next state, which no longer has the guest running,
-  puts the normal Guest screen back.
+  and answers `auth_result`: `ok: true` once the login service no longer has
+  the guest's session (the state that says so goes first and puts the normal
+  Guest screen back), else the reason, after 70 seconds "The guest session did
+  not end." Until then the screen says "Ending the guest session…".
 
 Protocol: `ToDaemon::EndGuest`.
 Between `reclogind` and its worker: `ToWorker::StartAuto` (`start_auto`).
@@ -1065,7 +1095,7 @@ in".
 ## Limits
 
 - There is no Hibernate. After Sleep nothing on the screen says the computer
-  woke, and a restart or shut down shows no screen of its own.
+  woke.
 - Only a user's newest session on the seat is returned to, and a session
   without a console cannot be returned to.
 - While a desktop is open nobody else can sign in through the login screen.
@@ -1074,7 +1104,7 @@ in".
   footer and the session picker while open, its Delete key does not repeat,
   and a key types when the finger goes down (no sliding between keys).
 - Touch is mapped onto the primary screen only.
-- There is no countdown or way to cancel an automatic login, and the login
+- There is no countdown before an automatic login, and the login
   screen can show for a moment before the desktop starts. A home folder that
   is encrypted or mounted by the user's password does not work with it.
 - There is no screen reader, magnifier or high-contrast mode.

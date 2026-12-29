@@ -27,7 +27,11 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 /// The protocol version both sides must agree on. `Hello` carries it.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
+
+/// The attempt number of the automatic login. Those a greeter starts count
+/// from the `first_attempt` of its `Hello`.
+pub const AUTOMATIC: u64 = 0;
 
 /// The greeter's exit status when a connected screen took no mode; reclogind
 /// names it in the log and counts it like any failure.
@@ -66,6 +70,10 @@ pub enum ToGreeter {
         page_dir: Option<PathBuf>,
         #[serde(default)]
         user_pages_dir: Option<PathBuf>,
+        /// The number of the first attempt this greeter starts; each next one
+        /// is one higher. No greeter before it used any of them, so an answer
+        /// to an old login screen cannot be taken for one to this one.
+        first_attempt: u64,
     },
     /// The display device, already opened by reclogind, which is its master
     /// while the login console is shown. Carries one handle. `path` is for
@@ -79,22 +87,41 @@ pub enum ToGreeter {
     /// Everything the screen shows that comes from the system. Sent at start
     /// and again whenever it changes; the newest one replaces the others.
     State(Box<State>),
+    /// The automatic login of this account runs. It is attempt
+    /// [`AUTOMATIC`].
+    AutoLogin { user: String },
     /// A question from PAM. The greeter shows `text` word for word and
     /// answers with `Answer { prompt_id: id, .. }`.
     Prompt {
+        attempt: u64,
         id: u64,
         kind: PromptKind,
         text: String,
     },
     /// A message from PAM or from reclogind, shown word for word, in order.
-    Message { kind: MessageKind, text: String },
+    Message {
+        attempt: u64,
+        kind: MessageKind,
+        text: String,
+    },
+    /// PAM accepted the person; the desktop is being started.
+    Accepted { attempt: u64 },
+    /// A line about no attempt: shown, and nothing typed is erased.
+    Notice { kind: MessageKind, text: String },
+    /// The login service accepted a restart or shut down. `PowerRefused`
+    /// follows when the computer does not go down after all.
+    GoingDown { action: PowerAction },
     /// A power action was refused or failed; `text` is the login service's
-    /// reason (or reclogind's), shown as an error line. Nothing is sent when
-    /// an action went through.
+    /// reason (or reclogind's), shown as an error line.
     PowerRefused { text: String },
-    /// The end of a login attempt. `ok: false` returns to the login screen
-    /// with `text` (if not empty) as the error line.
-    AuthResult { ok: bool, text: String },
+    /// The end of what the greeter (or the automatic login) started as
+    /// `attempt`: exactly one for each. `ok: false` returns to the login
+    /// screen with `text` (if not empty) as the error line.
+    AuthResult {
+        attempt: u64,
+        ok: bool,
+        text: String,
+    },
     /// The login console is no longer shown: stop drawing and reading input.
     /// The display and the input devices stop working for the greeter.
     Pause,
@@ -143,6 +170,10 @@ impl Framed for ToGreeter {
             ToGreeter::Device { .. } => "device",
             ToGreeter::DeviceRefused { .. } => "device_refused",
             ToGreeter::State(_) => "state",
+            ToGreeter::AutoLogin { .. } => "auto_login",
+            ToGreeter::Accepted { .. } => "accepted",
+            ToGreeter::Notice { .. } => "notice",
+            ToGreeter::GoingDown { .. } => "going_down",
             ToGreeter::Prompt { .. } => "prompt",
             ToGreeter::Message { .. } => "message",
             ToGreeter::PowerRefused { .. } => "power_refused",
@@ -305,20 +336,21 @@ pub enum ToDaemon {
     /// libinput closed the device opened for `request_id`.
     CloseDevice { request_id: u64 },
     /// Start a login for this person. PAM's questions come back as `Prompt`.
-    Begin { who: Who },
+    /// `attempt` is the greeter's number for it, new each time.
+    Begin { attempt: u64, who: Who },
     /// The answer to `Prompt { id: prompt_id, .. }`. The next packet is the
     /// answer itself, raw (`Channel::send_secret`), never JSON.
     Answer { prompt_id: u64 },
-    /// Abandon the login attempt in progress.
-    Cancel,
+    /// Abandon this login attempt, if it is the one in progress.
+    Cancel { attempt: u64 },
     /// The session to start after a successful login.
     ChooseSession { id: String },
     /// Bring this logged-in user's session to the front.
-    ReturnTo { user: String },
+    ReturnTo { attempt: u64, user: String },
     /// End the running guest session (the return screen's quiet button).
-    /// reclogind answers with `AuthResult`: `ok: true` when the session was
-    /// asked to end, else why not.
-    EndGuest,
+    /// reclogind answers with `AuthResult`: `ok: true` once the session has
+    /// gone, else why not.
+    EndGuest { attempt: u64 },
     /// A power action. `confirmed` is true when the person agreed to
     /// reclogind's `PowerQuestion` for this action.
     Power {
@@ -347,10 +379,10 @@ impl Framed for ToDaemon {
             ToDaemon::CloseDevice { .. } => "close_device",
             ToDaemon::Begin { .. } => "begin",
             ToDaemon::Answer { .. } => "answer",
-            ToDaemon::Cancel => "cancel",
+            ToDaemon::Cancel { .. } => "cancel",
             ToDaemon::ChooseSession { .. } => "choose_session",
             ToDaemon::ReturnTo { .. } => "return_to",
-            ToDaemon::EndGuest => "end_guest",
+            ToDaemon::EndGuest { .. } => "end_guest",
             ToDaemon::Power { .. } => "power",
             ToDaemon::SetLayout { .. } => "set_layout",
             ToDaemon::SwitchConsole { .. } => "switch_console",

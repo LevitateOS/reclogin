@@ -1,8 +1,18 @@
 //! What the person has chosen, typed and focused on the login screen, and
-//! how keys and clicks change it. No drawing and no devices here.
+//! how keys, clicks and reclogind's messages change it. What the screen is
+//! doing is its [`Stage`], what lies over that its [`Over`]
+//! ([`super::stage`]); this part gives the events to them and keeps the
+//! fields and the focus in line. No drawing and no devices here: what must be
+//! sent comes back as [`Outgoing`].
 
-use crate::protocol::{LoggedIn, MessageKind, PowerAction, PromptKind, State, User, Who};
+use super::stage::{Answered, Effect, Over, Said, Stage, GUEST};
+use crate::protocol::{
+    Framed, LoggedIn, MessageKind, PowerAction, PromptKind, Secret, State, ToDaemon, ToGreeter,
+    User, Who,
+};
 use zeroize::{Zeroize, Zeroizing};
+
+const WHO: &str = "reclogin-greeter";
 
 /// The longest password accepted, in characters. With at most four bytes a
 /// character it fits the storage reserved up front, so it is never moved.
@@ -42,8 +52,11 @@ pub enum Focus {
     LogIn,
     /// "End the guest session", under "Return to the guest session".
     EndGuest,
-    /// "Cancel" while PAM asks further questions, and on the power question.
+    /// "Cancel" while there is a login to cancel, and on the power question.
     Cancel,
+    /// Nothing: the screen waits for reclogind. A second Enter, or one held
+    /// down, must not press "Cancel".
+    Nowhere,
     /// A power action of the footer (Tab reaches them after "Log in").
     Power(PowerAction),
     /// "… anyway" on the power question.
@@ -76,7 +89,7 @@ pub enum Action {
     Submit,
     /// End the running guest session.
     EndGuest,
-    /// Abandon the login attempt (its further questions).
+    /// Abandon the login attempt.
     Cancel,
     SwitchConsole(u32),
     /// The person picked this session (`Session::id`).
@@ -132,38 +145,28 @@ pub enum Goal {
     Return(String),
 }
 
-/// What PAM said and asked during the login attempt under way.
-#[derive(Default)]
-pub struct Talk {
-    /// Messages (PAM's, and reclogind's own `Success` line), word for word,
-    /// in order, since the attempt began. Kept after a failure: they say why.
-    pub messages: Vec<(MessageKind, String)>,
-    /// Questions after the first password, in order; the last one without
-    /// an answer is the one being typed (into `Form::password`).
-    pub fields: Vec<Field>,
-    /// The question the next Enter answers: its prompt id and kind.
-    pub asking: Option<(u64, PromptKind)>,
-    /// Whether PAM asked anything yet. Only its first question, when it is a
-    /// secret one, takes the password typed on the login screen.
-    pub asked: bool,
-    /// How many of `messages` there were at the last answer.
-    pub answered_at: usize,
-    /// reclogind said the current password was accepted (`Success`): the
-    /// questions after it change the password.
-    pub changing: bool,
+/// What the greeter must send.
+pub enum Outgoing {
+    Message(ToDaemon),
+    /// `answer`, then the raw secret.
+    Answer {
+        prompt_id: u64,
+        secret: Secret,
+    },
 }
 
-pub struct Field {
-    /// PAM's prompt, word for word.
-    pub label: String,
-    pub answer: Option<Answered>,
-}
-
-/// What an answered question still shows. A secret answer keeps only its
-/// length: the text itself was sent and overwritten.
-pub enum Answered {
-    Hidden(usize),
-    Shown(String),
+/// Which screen is drawn. The built-in screens and Agent Pages both ask
+/// [`Form::shown`], so they cannot differ about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    /// "Shut down for everyone?".
+    PowerQuestion(PowerAction),
+    /// The login (or a question) with the on-screen keyboard under it.
+    Keyboard,
+    /// PAM's further questions.
+    Conversation,
+    /// The page of who is chosen.
+    Page(Screen),
 }
 
 pub struct Form {
@@ -176,28 +179,19 @@ pub struct Form {
     pub user_name: String,
     pub caps_lock: bool,
     /// The last message, shown under the password field.
-    pub notice: Option<(MessageKind, String)>,
-    /// A login attempt is under way.
-    pub busy: bool,
-    /// "Cancel" was chosen and sent; the form waits, busy, for reclogind's
-    /// `auth_result` before anything else can be sent.
-    pub cancelling: bool,
+    pub notice: Option<Said>,
+    /// PAM's messages of the attempt that failed last: they say why.
+    pub said: Vec<Said>,
     /// `Session::id` of the session to start.
     pub session: Option<String>,
-    /// The session menu is open, with this entry (index into
-    /// `State::sessions`) highlighted.
-    pub menu: Option<usize>,
-    pub talk: Talk,
-    /// The power question ("Shut down for everyone?") is shown for this
-    /// action. reclogind decides when it is asked (`power_question`); the
-    /// greeter never opens it by itself.
-    pub question: Option<PowerAction>,
-    /// Who reclogind said is logged in, for the question.
-    pub question_people: Vec<LoggedIn>,
-    /// `return_to` was sent: the answer clears `busy` again (success too,
-    /// since the screen is not shown any more).
-    pub returning: bool,
-    /// The on-screen keyboard.
+    /// What the screen is doing.
+    pub stage: Stage,
+    /// What lies over it.
+    pub over: Over,
+    /// The number of the next attempt this greeter starts; the first one
+    /// comes from reclogind's `hello`.
+    pub next_attempt: u64,
+    /// The on-screen keyboard's keys (whether it is open is in `over`).
     pub keyboard: super::osk::Osk,
 }
 
@@ -211,14 +205,11 @@ impl Form {
             user_name: String::new(),
             caps_lock: false,
             notice: None,
-            busy: false,
-            cancelling: false,
+            said: Vec::new(),
             session: None,
-            menu: None,
-            talk: Talk::default(),
-            question: None,
-            question_people: Vec::new(),
-            returning: false,
+            stage: Stage::Ready,
+            over: Over::Nothing,
+            next_attempt: 1,
             keyboard: super::osk::Osk::default(),
         };
         form.row = form.first_row(state);
@@ -263,8 +254,8 @@ impl Form {
         }
         // A power action that is gone: its question closes. (Whether it is
         // still needed is reclogind's to say, when it is answered.)
-        if self.question.is_some_and(|a| !power_allowed(state, a)) {
-            self.question = None;
+        if self.question().is_some_and(|a| !power_allowed(state, a)) {
+            self.over = self.over.closed();
             self.focus = self.entry_focus(state);
         }
         if let Focus::Power(action) = self.focus {
@@ -285,7 +276,7 @@ impl Form {
         {
             self.focus = self.entry_focus(state);
         }
-        self.menu = None;
+        self.close_menu();
     }
 
     /// The session a person starts unless they pick another: the one they
@@ -329,14 +320,104 @@ impl Form {
 
     /// Whether the session picker is shown: only when there is a choice.
     pub fn picker(&self, state: &State) -> bool {
+        self.stage.can_choose() && self.picker_place(state)
+    }
+
+    /// Whether the page has a place for the picker. It stays, empty, while
+    /// the screen waits.
+    pub fn picker_place(&self, state: &State) -> bool {
         state.sessions.len() > 1
-            && !self.talking()
             && !matches!(self.screen(state), Screen::Return)
             && !(self.screen(state) == Screen::Guest && guest_running(state))
     }
 
-    /// Where focus starts on the screen: where the person types first.
+    /// Which screen is drawn now.
+    pub fn shown(&self, state: &State) -> Shown {
+        if let Over::PowerQuestion { action, .. } = &self.over {
+            Shown::PowerQuestion(*action)
+        } else if self.over.keyboard() && super::osk::eligible(self, state) {
+            Shown::Keyboard
+        } else if self.talking() {
+            Shown::Conversation
+        } else {
+            Shown::Page(self.screen(state))
+        }
+    }
+
+    /// The action of the power question, while it is shown.
+    pub fn question(&self) -> Option<PowerAction> {
+        match &self.over {
+            Over::PowerQuestion { action, .. } => Some(*action),
+            Over::Nothing | Over::SessionMenu { .. } | Over::Keyboard => None,
+        }
+    }
+
+    /// Who reclogind said is logged in, for the power question.
+    pub fn question_people(&self) -> &[LoggedIn] {
+        match &self.over {
+            Over::PowerQuestion { people, .. } => people,
+            Over::Nothing | Over::SessionMenu { .. } | Over::Keyboard => &[],
+        }
+    }
+
+    /// The highlighted entry of the session menu, while it is open.
+    pub fn menu(&self) -> Option<usize> {
+        match &self.over {
+            Over::SessionMenu { at, .. } => Some(*at),
+            Over::Nothing | Over::PowerQuestion { .. } | Over::Keyboard => None,
+        }
+    }
+
+    pub fn close_menu(&mut self) {
+        if self.menu().is_some() {
+            self.over = self.over.closed();
+        }
+    }
+
+    /// PAM's messages: those of the attempt under way, else those of the one
+    /// that failed last.
+    pub fn messages(&self) -> &[Said] {
+        match (&self.stage, self.stage.talk()) {
+            (Stage::Auto { messages, .. }, _) => messages,
+            (_, Some(talk)) => &talk.messages,
+            (_, None) => &self.said,
+        }
+    }
+
+    /// PAM's further questions, answered and open.
+    pub fn fields(&self) -> &[super::stage::Field] {
+        self.stage.talk().map_or(&[], |talk| &talk.fields)
+    }
+
+    /// The questions change an expired password.
+    pub fn changing(&self) -> bool {
+        self.stage.talk().is_some_and(|talk| talk.changing)
+    }
+
+    /// The kind of the question being typed.
+    pub fn asking(&self) -> Option<PromptKind> {
+        match &self.stage {
+            Stage::Asked { kind, .. } => Some(*kind),
+            Stage::Ready
+            | Stage::Auto { .. }
+            | Stage::Checking { .. }
+            | Stage::Starting { .. }
+            | Stage::Cancelling { .. }
+            | Stage::Returning { .. }
+            | Stage::EndingGuest { .. }
+            | Stage::GoingDown { .. } => None,
+        }
+    }
+
+    /// Where focus starts on the screen: where the person types first, and
+    /// nowhere while the screen waits.
     fn entry_focus(&self, state: &State) -> Focus {
+        if !self.stage.listens() {
+            return Focus::Nowhere;
+        }
+        if self.talking() {
+            return Focus::Password;
+        }
         match self.screen(state) {
             Screen::Login => Focus::Password,
             Screen::Other | Screen::NoUsers => Focus::UserName,
@@ -350,85 +431,257 @@ impl Form {
         self.focus = self.entry_focus(state);
     }
 
-    /// Whether PAM asks further questions: the screen shows them instead
-    /// of the user list and the password.
+    /// Whether PAM asked further questions: the screen shows them instead of
+    /// the user list and the password.
     pub fn talking(&self) -> bool {
-        !self.talk.fields.is_empty()
+        !self.fields().is_empty()
     }
 
-    /// PAM asks a question the person must answer. One asked before is a new
-    /// try: that field, those after it and the messages from before the last
-    /// answer go (the ones since say why it is asked again).
-    pub fn ask(&mut self, id: u64, kind: PromptKind, label: String) {
-        if let Some(at) = self.talk.fields.iter().position(|f| f.label == label) {
-            self.talk.fields.truncate(at);
-            let old = self.talk.answered_at.min(self.talk.messages.len());
-            self.talk.messages.drain(..old);
-            self.talk.answered_at = 0;
+    /// Give an event to the stage and bring the rest of the form in line.
+    /// `None`: it has no row in the table, and nothing changed.
+    fn step(
+        &mut self,
+        state: &State,
+        event: impl FnOnce(Stage) -> (Stage, Effect),
+    ) -> Option<Vec<Outgoing>> {
+        let (stage, effect) = event(std::mem::replace(&mut self.stage, Stage::Ready));
+        self.stage = stage;
+        let mut out = Vec::new();
+        match effect {
+            Effect::Ignored => return None,
+            Effect::Done => {}
+            Effect::Answer { id, secret } => out.push(Outgoing::Answer {
+                prompt_id: id,
+                secret,
+            }),
+            Effect::Question => {
+                self.clear_password();
+                self.show_password = false;
+                self.notice = None;
+                self.close_menu();
+                self.focus = self.entry_focus(state);
+            }
+            Effect::Back {
+                messages,
+                notice,
+                erase,
+            } => {
+                self.said = messages;
+                self.notice = notice;
+                if erase {
+                    self.clear_password();
+                    self.show_password = false;
+                }
+                // The user (or typed name) and session are kept. Focus goes
+                // to the password (the button where there is none), unless
+                // the person was at work on the page meanwhile.
+                if self.question().is_none()
+                    && (erase || matches!(self.focus, Focus::Nowhere | Focus::Cancel))
+                {
+                    self.focus = if self.screen(state).has_password() {
+                        Focus::Password
+                    } else {
+                        Focus::LogIn
+                    };
+                }
+            }
         }
-        self.talk.fields.push(Field {
-            label,
-            answer: None,
-        });
-        self.talk.asking = Some((id, kind));
-        self.busy = false;
-        self.focus = Focus::Password;
-        self.show_password = false;
-        self.notice = None;
-        self.menu = None;
-        self.clear_password();
-    }
-
-    /// The question being typed was answered: keep what it may still show,
-    /// then clear the field.
-    pub fn answered(&mut self) {
-        let kind = self.talk.asking.take().map(|(_, kind)| kind);
-        self.talk.answered_at = self.talk.messages.len();
-        if let Some(field) = self
-            .talk
-            .fields
-            .iter_mut()
-            .rev()
-            .find(|f| f.answer.is_none())
-        {
-            field.answer = Some(match kind {
-                Some(PromptKind::Visible) => Answered::Shown(self.password.to_string()),
-                _ => Answered::Hidden(self.password.chars().count()),
-            });
+        if !self.stage.listens() {
+            self.focus = Focus::Nowhere;
         }
-        self.clear_password();
-        self.show_password = false;
-        self.notice = None;
-        self.busy = true;
+        self.over = std::mem::replace(&mut self.over, Over::Nothing).settled(&self.stage);
+        Some(out)
     }
 
-    /// The login attempt ended. On failure the screen comes back with the
-    /// user (or typed name) and session kept, the password cleared, focus on
-    /// the password (the button where there is none), `text` (if any) as its
-    /// error line and PAM's messages above it. On success the form stays busy
-    /// until reclogind lets the greeter go.
-    pub fn finish(&mut self, ok: bool, text: String, state: &State) {
-        self.busy = ok;
-        self.talk.fields.clear();
-        self.talk.asking = None;
-        self.talk.asked = false;
-        self.talk.changing = false;
-        self.clear_password();
-        self.show_password = false;
-        if !ok {
-            self.focus = if self.screen(state).has_password() {
-                Focus::Password
-            } else {
-                Focus::LogIn
+    /// Take a message from reclogind that is about the login or about power.
+    /// The others are the greeter's own.
+    pub fn receive(&mut self, message: ToGreeter, state: &State) -> Vec<Outgoing> {
+        let what = message.kind();
+        let before = self.stage.name();
+        let done = match message {
+            ToGreeter::AutoLogin { user } => {
+                self.said.clear();
+                self.step(state, |s| s.auto_login(user))
+            }
+            ToGreeter::Prompt {
+                attempt,
+                id,
+                kind,
+                text,
+            } => self.step(state, |s| s.prompt(attempt, id, kind, text)),
+            ToGreeter::Message {
+                attempt,
+                kind,
+                text,
+            } => self.step(state, |s| s.message(attempt, kind, text)),
+            ToGreeter::Accepted { attempt } => self.step(state, |s| s.accepted(attempt)),
+            ToGreeter::AuthResult { attempt, ok, text } => {
+                self.step(state, |s| s.auth_result(attempt, ok, text))
+            }
+            ToGreeter::GoingDown { action } => self.step(state, |s| s.going_down(action)),
+            // The service's reason, as the error line. In S9 it ends the
+            // state, in any other the question, if open, stays.
+            ToGreeter::PowerRefused { text } => {
+                if matches!(self.stage, Stage::GoingDown { .. }) {
+                    self.step(state, |s| s.power_refused(text))
+                } else {
+                    self.notice = Some((MessageKind::Error, text));
+                    Some(Vec::new())
+                }
+            }
+            ToGreeter::Notice { kind, text } => {
+                self.notice = Some((kind, text));
+                Some(Vec::new())
+            }
+            // reclogind's question before a restart or shut down while
+            // people are logged in: its list, not the greeter's own idea.
+            ToGreeter::PowerQuestion { action, people } => {
+                self.ask_power(action, people, state);
+                Some(Vec::new())
+            }
+            ToGreeter::Hello { .. }
+            | ToGreeter::Display { .. }
+            | ToGreeter::Device { .. }
+            | ToGreeter::DeviceRefused { .. }
+            | ToGreeter::State(_)
+            | ToGreeter::Pause
+            | ToGreeter::Resume
+            | ToGreeter::Quit
+            | ToGreeter::Ping { .. } => None,
+        };
+        done.unwrap_or_else(|| {
+            crate::log(WHO, format_args!("{what} passed over in state {before}"));
+            Vec::new()
+        })
+    }
+
+    /// Another console comes to the front. A typed password does not wait on
+    /// a screen nobody sees, and not silently: the screen says so when it is
+    /// shown again. One already sent is not affected. Nor does a question
+    /// about power wait on it.
+    pub fn left(&mut self, state: &State) {
+        if !self.password.is_empty() {
+            self.clear_password();
+            self.notice = Some((
+                MessageKind::Info,
+                "The password was cleared when you left this screen.".into(),
+            ));
+        }
+        self.close_question(state);
+    }
+
+    fn take_attempt(&mut self) -> u64 {
+        let attempt = self.next_attempt;
+        self.next_attempt += 1;
+        attempt
+    }
+
+    /// Do what a key or click asked for. [`Action::NextLayout`] is the
+    /// greeter's own: the keymap is not the form's.
+    pub fn apply(&mut self, action: Action, state: &State) -> Vec<Outgoing> {
+        let send = |message| vec![Outgoing::Message(message)];
+        match action {
+            Action::NextLayout => Vec::new(),
+            Action::SwitchConsole(number) => send(ToDaemon::SwitchConsole { number }),
+            Action::ChooseSession(id) => send(ToDaemon::ChooseSession { id }),
+            Action::Power { action, confirmed } => {
+                self.over = self.over.closed();
+                self.focus = Focus::Power(action);
+                self.notice = None;
+                send(ToDaemon::Power { action, confirmed })
+            }
+            Action::EndGuest => {
+                if !guest_running(state) || !matches!(self.stage, Stage::Ready) {
+                    return Vec::new();
+                }
+                let attempt = self.take_attempt();
+                self.forget();
+                match self.step(state, |s| s.end_guest(attempt)) {
+                    Some(_) => send(ToDaemon::EndGuest { attempt }),
+                    None => Vec::new(),
+                }
+            }
+            Action::Cancel => {
+                let Some(attempt) = self.stage.attempt() else {
+                    return Vec::new();
+                };
+                // An answer half typed goes; what was typed during an
+                // automatic login was not for it.
+                let answer = self.asking().is_some();
+                match self.step(state, Stage::cancel) {
+                    Some(_) => {
+                        if answer {
+                            self.clear_password();
+                        }
+                        self.notice = None;
+                        send(ToDaemon::Cancel { attempt })
+                    }
+                    None => Vec::new(),
+                }
+            }
+            Action::Submit => self.send_form(state),
+        }
+    }
+
+    /// The last failure is no longer shown: something new was sent.
+    fn forget(&mut self) {
+        self.notice = None;
+        self.said.clear();
+    }
+
+    /// Send what is on the screen: the answer to PAM's question, or the
+    /// login (or return) the main button stands for.
+    fn send_form(&mut self, state: &State) -> Vec<Outgoing> {
+        if let Some(kind) = self.asking() {
+            let shown = match kind {
+                PromptKind::Visible => Answered::Shown(self.password.to_string()),
+                PromptKind::Secret => Answered::Hidden(self.password.chars().count()),
             };
-            self.notice = (!text.is_empty()).then_some((MessageKind::Error, text));
+            let secret = Secret::copy_from(&self.password);
+            self.clear_password();
+            self.show_password = false;
+            self.notice = None;
+            return self
+                .step(state, |s| s.answer(shown, secret))
+                .unwrap_or_default();
         }
+        if !matches!(self.stage, Stage::Ready) {
+            return Vec::new();
+        }
+        let Some(goal) = self.goal(state) else {
+            return Vec::new();
+        };
+        self.forget();
+        let attempt = self.take_attempt();
+        let who = match goal {
+            // reclogind answers with `auth_result`: ok when the session came
+            // to the front, else why not.
+            Goal::Return(user) => {
+                let to = user.clone();
+                self.step(state, |s| s.return_to(attempt, to));
+                return vec![Outgoing::Message(ToDaemon::ReturnTo { attempt, user })];
+            }
+            Goal::Begin(who) => who,
+        };
+        let guest = who == Who::Guest;
+        let secret = (!guest).then(|| Secret::copy_from(&self.password));
+        self.clear_password();
+        self.show_password = false;
+        self.step(state, |s| s.begin(attempt, guest, secret));
+        let mut out = Vec::new();
+        if let Some(id) = &self.session {
+            out.push(Outgoing::Message(ToDaemon::ChooseSession {
+                id: id.clone(),
+            }));
+        }
+        out.push(Outgoing::Message(ToDaemon::Begin { attempt, who }));
+        out
     }
 
     /// Choose a row of the list. Nothing typed for the other row is kept
     /// except the typed user name.
     pub fn select(&mut self, row: Row, state: &State) {
-        if self.busy || self.talking() {
+        if !self.stage.can_choose() {
             return;
         }
         match &row {
@@ -441,7 +694,7 @@ impl Form {
             self.clear_password();
             self.show_password = false;
             self.notice = None;
-            self.talk.messages.clear();
+            self.said.clear();
             self.session = self.default_session(state);
         }
     }
@@ -470,12 +723,23 @@ impl Form {
 
     fn focus_order(&self, state: &State) -> Vec<Focus> {
         let multiple_layouts = state.layouts.len() > 1;
-        if self.question.is_some() {
+        if self.question().is_some() {
             let mut order = vec![Focus::Confirm, Focus::Cancel];
             if multiple_layouts {
                 order.push(Focus::Layout);
             }
             order.extend(power_focuses(state));
+            return order;
+        }
+        if !self.stage.listens() {
+            // While it waits: Cancel, where there is one, and the layout.
+            let mut order = Vec::new();
+            if self.stage.can_cancel() {
+                order.push(Focus::Cancel);
+            }
+            if multiple_layouts {
+                order.push(Focus::Layout);
+            }
             return order;
         }
         if self.talking() {
@@ -504,6 +768,9 @@ impl Form {
             order.push(Focus::Layout);
         }
         order.push(Focus::LogIn);
+        if self.stage.can_cancel() {
+            order.push(Focus::Cancel);
+        }
         if screen == Screen::Guest && guest_running(state) {
             order.push(Focus::EndGuest);
         }
@@ -513,11 +780,16 @@ impl Form {
 
     fn move_focus(&mut self, state: &State, forward: bool) {
         let order = self.focus_order(state);
-        let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
-        let next = if forward {
-            (at + 1) % order.len()
-        } else {
-            (at + order.len() - 1) % order.len()
+        if order.is_empty() {
+            return;
+        }
+        let at = order.iter().position(|f| *f == self.focus);
+        let next = match (at, forward) {
+            (Some(at), true) => (at + 1) % order.len(),
+            (Some(at), false) => (at + order.len() - 1) % order.len(),
+            // From nowhere: in at one end.
+            (None, true) => 0,
+            (None, false) => order.len() - 1,
         };
         self.focus = order[next];
     }
@@ -541,7 +813,7 @@ impl Form {
 
     /// Open the session menu on the session in use.
     pub fn open_menu(&mut self, state: &State) {
-        if self.busy || !self.picker(state) {
+        if !self.picker(state) || self.question().is_some() {
             return;
         }
         let at = self
@@ -549,13 +821,16 @@ impl Form {
             .as_ref()
             .and_then(|id| state.sessions.iter().position(|s| &s.id == id))
             .unwrap_or(0);
-        self.menu = Some(at);
+        self.over = Over::SessionMenu {
+            at,
+            keyboard: self.over.keyboard(),
+        };
         self.focus = Focus::Session;
     }
 
     /// Choose the session at `index` of the menu and close it.
     pub fn pick_session(&mut self, index: usize, state: &State) -> Option<Action> {
-        self.menu = None;
+        self.close_menu();
         self.focus = Focus::Session;
         let session = state.sessions.get(index)?;
         self.session = Some(session.id.clone());
@@ -563,16 +838,21 @@ impl Form {
     }
 
     fn menu_key(&mut self, key: Key, state: &State) -> Option<Action> {
-        let at = self.menu?;
+        let Over::SessionMenu { at, .. } = &mut self.over else {
+            return None;
+        };
         let last = state.sessions.len().saturating_sub(1);
         match key {
             Key::Console(n) => return Some(Action::SwitchConsole(n)),
-            Key::Up => self.menu = Some(at.saturating_sub(1)),
-            Key::Down => self.menu = Some((at + 1).min(last)),
-            Key::Enter | Key::Char(' ') => return self.pick_session(at, state),
-            Key::Escape => self.menu = None,
+            Key::Up => *at = at.saturating_sub(1),
+            Key::Down => *at = (*at + 1).min(last),
+            Key::Enter | Key::Char(' ') => {
+                let at = *at;
+                return self.pick_session(at, state);
+            }
+            Key::Escape => self.close_menu(),
             Key::Tab | Key::BackTab => {
-                self.menu = None;
+                self.close_menu();
                 self.move_focus(state, key == Key::Tab);
             }
             _ => {}
@@ -585,12 +865,11 @@ impl Form {
     /// answers a restart or shut down with its question ([`Form::ask_power`]).
     /// Not while a login is under way.
     pub fn press_power(&mut self, action: PowerAction, state: &State) -> Option<Action> {
-        if self.busy || !power_allowed(state, action) {
+        if !self.stage.listens() || !power_allowed(state, action) {
             return None;
         }
         self.notice = None;
-        self.menu = None;
-        self.question = None;
+        self.over = self.over.closed();
         self.focus = Focus::Power(action);
         Some(Action::Power {
             action,
@@ -600,13 +879,15 @@ impl Form {
 
     /// reclogind asks before `action`: `people` are logged in.
     pub fn ask_power(&mut self, action: PowerAction, people: Vec<LoggedIn>, state: &State) {
-        if self.busy || !power_allowed(state, action) {
+        if !self.stage.listens() || !power_allowed(state, action) {
             return;
         }
-        self.menu = None;
         self.notice = None;
-        self.question = Some(action);
-        self.question_people = people;
+        self.over = Over::PowerQuestion {
+            action,
+            people,
+            keyboard: self.over.keyboard(),
+        };
         // Not on "… anyway": Enter must not shut everyone's work down.
         self.focus = Focus::Cancel;
     }
@@ -614,9 +895,10 @@ impl Form {
     /// Leave the power question: focus goes back to the footer action it
     /// was opened from.
     pub fn close_question(&mut self, state: &State) {
-        let Some(action) = self.question.take() else {
+        let Some(action) = self.question() else {
             return;
         };
+        self.over = self.over.closed();
         self.focus = if power_allowed(state, action) {
             Focus::Power(action)
         } else {
@@ -625,7 +907,7 @@ impl Form {
     }
 
     fn question_key(&mut self, key: Key, state: &State) -> Option<Action> {
-        let action = self.question?;
+        let action = self.question()?;
         match key {
             Key::Console(n) => return Some(Action::SwitchConsole(n)),
             Key::Tab => self.move_focus(state, true),
@@ -650,10 +932,10 @@ impl Form {
 
     /// Apply a key. Returns what the program must do beyond redrawing.
     pub fn key(&mut self, key: Key, state: &State) -> Option<Action> {
-        if self.question.is_some() {
+        if self.question().is_some() {
             return self.question_key(key, state);
         }
-        if self.menu.is_some() {
+        if self.menu().is_some() {
             return self.menu_key(key, state);
         }
         match key {
@@ -683,7 +965,7 @@ impl Form {
                 Focus::Session => self.open_menu(state),
                 Focus::Layout => return (state.layouts.len() > 1).then_some(Action::NextLayout),
                 Focus::Power(action) => return self.press_power(action, state),
-                Focus::Confirm => {}
+                Focus::Confirm | Focus::Nowhere => {}
             },
             Key::Char(' ')
                 if matches!(
@@ -707,12 +989,12 @@ impl Form {
                     _ => return self.submit(state),
                 }
             }
-            Key::Escape if !self.busy => match self.focus {
+            Key::Escape if self.stage.listens() => match self.focus {
                 Focus::Password => self.clear_password(),
                 Focus::UserName => self.user_name.clear(),
                 _ => {}
             },
-            Key::Backspace if !self.busy => match self.typing_target(state) {
+            Key::Backspace if self.stage.listens() => match self.typing_target(state) {
                 Some(Focus::UserName) => {
                     self.focus = Focus::UserName;
                     self.user_name.pop();
@@ -723,23 +1005,25 @@ impl Form {
                 }
                 None => {}
             },
-            Key::Char(c) if !self.busy && !c.is_control() => match self.typing_target(state) {
-                Some(Focus::UserName) => {
-                    self.focus = Focus::UserName;
-                    if self.user_name.chars().count() < USER_NAME_MAX_CHARS
-                        && name_char(c, self.user_name.is_empty())
-                    {
-                        self.user_name.push(c);
+            Key::Char(c) if self.stage.listens() && !c.is_control() => {
+                match self.typing_target(state) {
+                    Some(Focus::UserName) => {
+                        self.focus = Focus::UserName;
+                        if self.user_name.chars().count() < USER_NAME_MAX_CHARS
+                            && name_char(c, self.user_name.is_empty())
+                        {
+                            self.user_name.push(c);
+                        }
                     }
-                }
-                Some(_) => {
-                    self.focus = Focus::Password;
-                    if self.password.chars().count() < PASSWORD_MAX_CHARS {
-                        self.password.push(c);
+                    Some(_) => {
+                        self.focus = Focus::Password;
+                        if self.password.chars().count() < PASSWORD_MAX_CHARS {
+                            self.password.push(c);
+                        }
                     }
+                    None => {}
                 }
-                None => {}
-            },
+            }
             _ => {}
         }
         None
@@ -767,11 +1051,12 @@ impl Form {
     }
 
     fn submit(&mut self, state: &State) -> Option<Action> {
-        if self.busy {
+        // In S2 the button waits until the automatic login has ended.
+        if !matches!(self.stage, Stage::Ready | Stage::Asked { .. }) {
             return None;
         }
         let screen = self.screen(state);
-        if self.talk.asking.is_none() {
+        if self.asking().is_none() {
             if screen.has_user_name() && clean_user_name(&self.user_name).is_empty() {
                 self.notice = Some((MessageKind::Error, "Type a user name first.".into()));
                 self.focus = Focus::UserName;
@@ -782,10 +1067,7 @@ impl Form {
             }
         }
         // An empty secret never reaches PAM; an empty visible answer may.
-        let secret = match self.talk.asking {
-            Some((_, kind)) => kind == PromptKind::Secret,
-            None => true,
-        };
+        let secret = self.asking() != Some(PromptKind::Visible);
         if secret && self.password.is_empty() {
             self.notice = Some((MessageKind::Error, "Type your password first.".into()));
             self.focus = Focus::Password;
@@ -794,9 +1076,6 @@ impl Form {
         Some(Action::Submit)
     }
 }
-
-/// The guest's account name, as the login service reports its session.
-const GUEST: &str = "guest";
 
 /// Whether a guest session is running (the guest is not in `State::users`;
 /// the login service's list of running sessions has it).
