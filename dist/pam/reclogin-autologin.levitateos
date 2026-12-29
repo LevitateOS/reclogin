@@ -25,7 +25,6 @@ session    required     pam_selinux.so open
 session    required     pam_namespace.so
 session    optional     pam_keyinit.so force revoke
 session    include      system-auth
--session   optional     pam_kwallet5.so auto_start
--session   optional     pam_gnome_keyring.so auto_start
+-session   optional     pam_recsecret.so autologin
 session    include      postlogin
 -session   optional     pam_ck_connector.so

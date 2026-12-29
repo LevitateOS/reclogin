@@ -16,5 +16,7 @@ account   include    base-account
 password  required   pam_deny.so
 session   optional   pam_loginuid.so
 -session  optional   pam_keyinit.so force revoke
+# base-session runs pam_recsecret.so, which recognizes the reclogin-autologin
+# service automatically (account lock, no double session invocation).
 session   include    base-session
 -session  optional   pam_elogind.so
