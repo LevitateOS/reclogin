@@ -12,7 +12,10 @@
 //!   offered only when its polkit rule is read before every other rule file
 //!   (`reclogind`'s `guest.rs`, "the polkit order");
 //! - `idle_seconds`: switch the display off after this many seconds without
-//!   input; `0` never; 600 when unset.
+//!   input; `0` never; 600 when unset;
+//! - `reduced_motion`: `on` or `off` (default `off`), whether Agent Pages
+//!   show their animations at rest (`prefers-reduced-motion: reduce`). Nobody
+//!   is logged in yet, so a person's own desktop setting cannot be read.
 //!
 //! Unknown keys and unreadable values are reported and ignored: a mistake in
 //! the file must never keep the login screen from starting.
@@ -31,6 +34,7 @@ pub struct Config {
     pub guest_rules_check: bool,
     /// `None`: not set, `reclogind` uses 600.
     pub idle_seconds: Option<u64>,
+    pub reduced_motion: bool,
 }
 
 impl Default for Config {
@@ -41,6 +45,7 @@ impl Default for Config {
             guest: false,
             guest_rules_check: true,
             idle_seconds: None,
+            reduced_motion: false,
         }
     }
 }
@@ -115,6 +120,13 @@ impl Config {
                     Ok(n) => config.idle_seconds = Some(n),
                     Err(_) => problems.push(format!(
                         "line {at}: idle_seconds must be a whole number, not {value:?}; ignored"
+                    )),
+                },
+                "reduced_motion" => match value {
+                    "on" | "yes" | "true" => config.reduced_motion = true,
+                    "off" | "no" | "false" => config.reduced_motion = false,
+                    _ => problems.push(format!(
+                        "line {at}: reduced_motion must be on or off, not {value:?}; ignored"
                     )),
                 },
                 _ => problems.push(format!("line {at}: unknown key {key:?}, ignored")),

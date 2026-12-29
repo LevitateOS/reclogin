@@ -219,6 +219,7 @@ impl PreviewPreset {
             running: Vec::new(),
             clock_24h: true,
             idle_seconds: None,
+            reduced_motion: false,
         };
 
         let since_ts = |h: u32, m: u32| -> Option<i64> {

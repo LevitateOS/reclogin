@@ -31,7 +31,7 @@ use anyhow::{bail, Context, Result};
 use chrono::{Local, Timelike};
 use reclogin::brand::Brand;
 use reclogin::log;
-use reclogin::page::{self, LoadedPage};
+use reclogin::page::{self, Drawn, LoadedPage, Moment, PageView};
 use reclogin::protocol::{
     Secret, State, ToDaemon, ToGreeter, GREETER_EXIT_NO_MODE, GREETER_EXIT_NO_SCREEN, VERSION,
 };
@@ -322,6 +322,20 @@ fn start(link: &mut Link) -> Result<Option<Start>> {
     }))
 }
 
+/// The Agent Page on the screen and what the person did on it.
+struct OnPage {
+    fingerprint: String,
+    view: PageView,
+    /// Its moments are counted from here.
+    began: Instant,
+}
+
+/// Pictures of a moving page: at most this many a second, and never more
+/// than a quarter of the time spent on drawing, so that typing and the login
+/// come first on a slow computer too.
+const FRAMES_PER_SECOND: f32 = 30.0;
+const REST_PER_DRAW: f32 = 3.0;
+
 struct Greeter {
     link: Rc<RefCell<Link>>,
     look: Look,
@@ -332,6 +346,10 @@ struct Greeter {
     form: Form,
     frame: Pixmap,
     hits: Vec<(Area, Target)>,
+    on_page: Option<OnPage>,
+    /// When an animation of the page needs the next picture; `None`: nothing
+    /// moves.
+    next_frame: Option<Instant>,
     paused: bool,
     dirty: bool,
     /// Pointer drawn into the frame because there is no hardware cursor.
@@ -373,16 +391,17 @@ fn run(locked: bool) -> Result<()> {
     let mut frame = Pixmap::new(w, h).context("frame size")?;
     let minute = Local::now().minute();
     // Put the first frame on screen BEFORE XKB compile + libinput device probing.
-    let hits = {
+    let mut on_page = None;
+    let drawn = {
         let clock = Clock::at(Local::now(), state.clock_24h);
         let view = login::View {
             state: &state,
             form: &form,
             clock: &clock,
         };
-        let hits = render_frame(&mut look, &mut pages, &mut frame, &view);
+        let drawn = render_frame(&mut look, &mut pages, &mut on_page, &mut frame, &view);
         screen.present(&frame).map_err(|e| e.context(NoMode))?;
-        hits
+        drawn
     };
     let layout = state
         .layouts
@@ -399,13 +418,16 @@ fn run(locked: bool) -> Result<()> {
         state,
         form,
         frame,
-        hits,
+        hits: Vec::new(),
+        on_page,
+        next_frame: None,
         paused: false,
         dirty: false,
         soft_pointer: None,
         minute,
         watch: watch::Watch::new(),
     };
+    greeter.drew(drawn, Instant::now());
     greeter.draw_others();
     greeter.link.borrow().send(&ToDaemon::Ready)?;
     greeter.serve()
@@ -432,6 +454,17 @@ impl Greeter {
                     self.on_happening(happening);
                 }
             }
+            // Nothing moves while the screens are off or another console is
+            // shown.
+            let moving = self
+                .next_frame
+                .filter(|_| !self.paused && !self.watch.asleep);
+            if moving.is_some_and(|due| due <= Instant::now()) {
+                self.next_frame = None;
+                if self.dirty || !self.screen.ready() || !self.draw_moving()? {
+                    self.dirty = true;
+                }
+            }
             if self.dirty && !self.paused && !self.watch.asleep && self.screen.ready() {
                 self.draw()?;
             }
@@ -443,6 +476,9 @@ impl Greeter {
                 let mut due = next_minute();
                 if let Some(watch) = self.watch_due() {
                     due = due.min(watch);
+                }
+                if let Some(frame) = self.next_frame.filter(|_| !self.watch.asleep) {
+                    due = due.min(frame);
                 }
                 if let Some(repeat) = self.input.repeat_due() {
                     due = due.min(repeat);
@@ -514,15 +550,88 @@ impl Greeter {
             form: &self.form,
             clock: &clock,
         };
-        self.hits = render_frame(&mut self.look, &mut self.pages, &mut self.frame, &view);
+        let started = Instant::now();
+        let drawn = render_frame(
+            &mut self.look,
+            &mut self.pages,
+            &mut self.on_page,
+            &mut self.frame,
+            &view,
+        );
         if let Some((x, y)) = self.soft_pointer {
             kms::draw_arrow(&mut self.frame, x, y);
         }
         self.screen.present(&self.frame)?;
         self.draw_others();
         self.dirty = false;
+        self.drew(drawn, started);
         self.after_draw();
         Ok(())
+    }
+
+    /// Take over what a picture, begun at `started`, left behind.
+    fn drew(&mut self, drawn: Drawn, started: Instant) {
+        self.hits = drawn.hits;
+        if self.form.set_page_stops(drawn.stops, &self.state) {
+            self.dirty = true;
+        }
+        self.plan_next(drawn.next, started);
+    }
+
+    /// The next moment of the page's animations, drawn over the picture
+    /// before it. `false`: it needs a whole new picture.
+    fn draw_moving(&mut self) -> Result<bool> {
+        // A pointer drawn into the picture would leave a copy of itself.
+        if self.soft_pointer.is_some() {
+            return Ok(false);
+        }
+        let clock = Clock::at(Local::now(), self.state.clock_24h);
+        let view = login::View {
+            state: &self.state,
+            form: &self.form,
+            clock: &clock,
+        };
+        let started = Instant::now();
+        let (Some(page), Some(on)) = (self.pages.active_for(&self.form.row), &mut self.on_page)
+        else {
+            return Ok(false);
+        };
+        if page.fingerprint != on.fingerprint {
+            return Ok(false);
+        }
+        on.view.moment = Moment::At(on.began.elapsed().as_secs_f32());
+        let Some(moved) = page.draw_moving(&mut self.look, &mut self.frame, &view, &on.view) else {
+            return Ok(false);
+        };
+        on.view.since = Some(moved.playing);
+        self.screen.present(&self.frame)?;
+        self.plan_next(moved.next, started);
+        Ok(true)
+    }
+
+    fn plan_next(&mut self, next: Option<f32>, started: Instant) {
+        self.next_frame = next.map(|next| {
+            let pause = started.elapsed().as_secs_f32() * REST_PER_DRAW;
+            Instant::now()
+                + Duration::from_secs_f32(next.max(1.0 / FRAMES_PER_SECOND).max(pause).min(3600.0))
+        });
+    }
+
+    /// Open or close a fold of the page, or go to a place on it. Nothing
+    /// leaves the greeter, and what is typed stays as it is.
+    fn activate(&mut self, uid: usize) {
+        let clock = Clock::at(Local::now(), self.state.clock_24h);
+        let view = login::View {
+            state: &self.state,
+            form: &self.form,
+            clock: &clock,
+        };
+        let size = (self.frame.width(), self.frame.height());
+        if let (Some(page), Some(on)) = (self.pages.active_for(&self.form.row), &mut self.on_page) {
+            if page.fingerprint == on.fingerprint {
+                page.activate(&mut self.look, size, &view, &mut on.view, uid);
+            }
+        }
     }
 
     fn send(&self, message: &ToDaemon) {
@@ -759,7 +868,8 @@ impl Greeter {
                 self.form.focus = Focus::EndGuest;
                 self.act(Action::EndGuest);
             }
-            Target::SessionOption(_) | Target::Menu | Target::Confirm => {}
+            Target::Page(uid) => self.act(Action::Page(uid)),
+            Target::SessionOption(_) | Target::Menu | Target::Confirm | Target::Slot => {}
             Target::OnScreenKeyboard => reclogin::ui::osk::open(&mut self.form, &self.state),
             Target::Key(id) => self.press_key(id),
         }
@@ -821,6 +931,10 @@ impl Greeter {
             self.next_layout();
             return;
         }
+        if let Action::Page(uid) = action {
+            self.activate(uid);
+            return;
+        }
         let out = self.form.apply(action, &self.state);
         self.send_all(out);
     }
@@ -840,12 +954,37 @@ impl Greeter {
 fn render_frame(
     look: &mut Look,
     pages: &mut PageStore,
+    on_page: &mut Option<OnPage>,
     frame: &mut Pixmap,
     view: &login::View,
-) -> Vec<(Area, Target)> {
+) -> Drawn {
     if let Some(page) = pages.active_for(&view.form.row) {
-        match page.draw(look, frame, view) {
-            Ok(hits) => return hits,
+        // Another page starts anew.
+        let on = match on_page.take() {
+            Some(on) if on.fingerprint == page.fingerprint => on,
+            _ => OnPage {
+                fingerprint: page.fingerprint.clone(),
+                view: PageView {
+                    since: Some(page::Playing::new()),
+                    ..PageView::first(&page.doc, view.state.reduced_motion)
+                },
+                began: Instant::now(),
+            },
+        };
+        let on = on_page.insert(on);
+        on.view.moment = Moment::At(on.began.elapsed().as_secs_f32());
+        on.view.reduced = view.state.reduced_motion;
+        on.view.focus = match view.form.focus {
+            Focus::Page(uid) => Some(uid),
+            _ => None,
+        };
+        match page.draw(look, frame, view, &on.view) {
+            Ok(mut drawn) => {
+                if let Some(playing) = drawn.playing.take() {
+                    on.view.since = Some(playing);
+                }
+                return drawn;
+            }
             Err(e) => {
                 log(
                     WHO,
@@ -855,9 +994,13 @@ fn render_frame(
             }
         }
     }
+    *on_page = None;
     let mut painter = look.begin(frame);
     reclogin::ui::screens::draw(&mut painter, view);
-    painter.into_hits()
+    Drawn {
+        hits: painter.into_hits(),
+        ..Drawn::default()
+    }
 }
 
 /// A little after the clock's next minute.

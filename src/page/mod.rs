@@ -5,12 +5,18 @@
 
 pub mod css;
 pub mod diagnostics;
+pub mod draw;
 pub mod edits;
 pub mod html;
+pub mod layout;
+pub mod motion;
 pub mod preview;
 pub mod render;
 pub mod spec;
 pub mod storage;
+pub mod syntax;
+pub mod values;
+pub mod verify;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -21,12 +27,12 @@ pub use css::Stylesheet;
 pub use diagnostics::{CheckReport, Disclosure, Problem, ProblemBag, Status};
 pub use edits::{apply_edits, DesignEdit, EditFile};
 pub use html::HtmlDoc;
+pub use layout::{PageView, Playing};
+pub use motion::Moment;
 pub use preview::{load_state_file, PreviewPreset};
-pub use render::LoadedPage;
+pub use render::{Drawn, LoadedPage};
 pub use spec::{generate_guide, ToolNames, STANDARD_VERSION};
-pub use storage::{
-    default_page_dir, PageTarget, SYSTEM_PAGE_DIR, USER_PAGES_DIR,
-};
+pub use storage::{default_page_dir, PageTarget, SYSTEM_PAGE_DIR, USER_PAGES_DIR};
 
 /// Result of running the full Agent Page check pipeline (HTML + CSS + static H16/P2 + drawn-page H16).
 pub struct ValidatedPage {
@@ -38,6 +44,16 @@ pub struct ValidatedPage {
 
 /// Run the full validation pipeline on `(html, css)`.
 pub fn check(html_src: &str, css_src: &str, disclosure: Option<Disclosure>) -> ValidatedPage {
+    validate(html_src, css_src, disclosure, true)
+}
+
+/// `advise`: also look for hidden text, which only gives warnings.
+fn validate(
+    html_src: &str,
+    css_src: &str,
+    disclosure: Option<Disclosure>,
+    advise: bool,
+) -> ValidatedPage {
     let mut html_errors = ProblemBag::default();
     let mut css_errors = ProblemBag::default();
     let mut warnings = ProblemBag::default();
@@ -47,8 +63,13 @@ pub fn check(html_src: &str, css_src: &str, disclosure: Option<Disclosure>) -> V
     let sheet = css::parse_and_validate(css_src, &mut css_errors, &mut warnings);
 
     if let (Some(d), Some(s)) = (&doc, &sheet) {
-        css::check_static_rules(d, s, &mut css_errors, &mut warnings);
-        render::verify_drawn(d, s, &mut css_errors);
+        if !verify::too_heavy(d, s, &mut css_errors) {
+            css::check_static_rules(d, s, &mut css_errors, &mut warnings);
+            verify::verify_drawn(d, s, &mut css_errors, &mut warnings);
+        }
+        if advise && html_errors.is_empty() && css_errors.is_empty() {
+            verify::hidden_text(d, s, &mut warnings);
+        }
     }
 
     let report = CheckReport::from_bags(html_errors, css_errors, warnings, errors);
@@ -75,7 +96,7 @@ pub fn load_and_validate_dir(dir: &Path, brand_dir: &Path) -> Result<Option<Load
         return Ok(None);
     };
     let disclosure = files.meta.as_ref().and_then(|m| m.disclosure);
-    let checked = check(&files.html, &files.css, disclosure);
+    let checked = validate(&files.html, &files.css, disclosure, false);
     if !checked.report.is_ok() {
         let first = checked
             .report

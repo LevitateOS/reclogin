@@ -81,6 +81,7 @@ pub fn read(config: &Config, login: &View) -> State {
             .collect(),
         clock_24h: host::clock_24h(&host::time_locale(Path::new(host::LOCALE_CONF))),
         idle_seconds: config.idle_seconds.or(Some(IDLE_SECONDS)),
+        reduced_motion: config.reduced_motion,
     };
     fit(&mut state);
     state

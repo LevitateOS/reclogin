@@ -14,7 +14,7 @@ of this repository.
 |---|---|---|
 | `reclogind` | root | Takes console 7 and puts it in graphics mode, with console switching by signal. Opens the display device and is its master while console 7 is shown. Starts the greeter. Opens input devices when the greeter asks (only `/dev/input/event*` character devices, read-only, non-blocking) and revokes them when the console is left. Reads the users, sessions and keyboard layout. Gives everything back at exit (text mode, keyboard mode, the console it started from). |
 | `reclogind --login-service` | root, started by `reclogind` | The login-service helper (see "Other people and power"): the only code that talks to logind or elogind over the system bus. Hidden mode, like `--session-worker`. |
-| `reclogin-greeter` | the account `reclogin`, no rights | Receives the display and the input devices as open handles, sets the mode, draws the login screen on the processor (tiny-skia, cosmic-text with only the brand's fonts), reads input through libinput and libxkbcommon, and tells reclogind what the person chose and typed. |
+| `reclogin-greeter` | the account `reclogin`, no rights | Receives the display and the input devices as open handles, sets the mode, draws the login screen on the processor (tiny-skia, cosmic-text with the brand's fonts), reads input through libinput and libxkbcommon, and tells reclogind what the person chose and typed. |
 
 They talk over a Unix `SOCK_SEQPACKET` socket pair, one JSON message per
 packet; file handles travel beside the message that announces them
@@ -28,7 +28,7 @@ storage that is overwritten after use (see "Secrets on the way").
 
 | File | Read by | What |
 |---|---|---|
-| `/etc/reclogin.conf` | reclogind | `key = value` lines: `autologin`, `autologin_session`, `guest` (`on`/`off`, default `off`), `guest_rules_check` (`on`/`off`, default `on`; see "The guest's polkit rule is read first"), `idle_seconds`. Unknown keys are reported and ignored. `autologin` and `autologin_session`: see "Automatic login". |
+| `/etc/reclogin.conf` | reclogind | `key = value` lines: `autologin`, `autologin_session`, `guest` (`on`/`off`, default `off`), `guest_rules_check` (`on`/`off`, default `on`; see "The guest's polkit rule is read first"), `idle_seconds`, `reduced_motion` (`on`/`off`, default `off`; see "Agent Pages"). Unknown keys are reported and ignored. `autologin` and `autologin_session`: see "Automatic login". |
 | `/etc/passwd`, `/etc/shells` | reclogind | The users in the list: uid 1000 to 60000, a shell from `/etc/shells` when it exists, an existing home. |
 | `/usr/share/wayland-sessions/*.desktop`, `/usr/share/xsessions/*.desktop` | reclogind | The sessions. Not offered: `Hidden=true` or `NoDisplay=true`, a `TryExec` or an `Exec` program that does not exist. A Wayland and an X file of the same name (file name or `Name=`): the Wayland one. |
 | `/etc/X11/xorg.conf.d/*.conf` | reclogind | `XkbLayout`, `XkbVariant`, `XkbModel`, `XkbOptions` (both OSes: the installer's `x11-keyboard` writes `00-keyboard.conf`); a comma list is several layouts; `us` without them. Names from `/usr/share/X11/xkb/rules/evdev.xml`. |
@@ -37,6 +37,8 @@ storage that is overwritten after use (see "Secrets on the way").
 | `/etc/locale.conf` | reclogind | `LC_TIME` or `LANG`, for a 12- or 24-hour clock; `LC_CTYPE` or `LANG`, given to the greeter as `LC_CTYPE` for its compose table. |
 | `/usr/lib/recab/immutable` | reclogind | recab's marker on an A/B installation; its first word, `A` or `B`, is the booted root, shown after the host name. Absent without A/B. |
 | `/usr/share/reclogin/` | greeter | The brand folder: `brand.json`, the background PNGs it lists (`backgrounds/`), and the fonts in `fonts/` (or `../fonts/`). |
+| `/usr/share/reclogin/page/`, `/var/lib/reclogin/page/`, `/var/lib/reclogin/pages/<user>/` | greeter | The Agent Pages: the shipped one, the computer's own and each user's own (see "Agent Pages"). |
+| `/usr/share/fonts/` | greeter | Only for a letter of an Agent Page that the brand's fonts do not have: the first font of the system with it. |
 | `/etc/localtime` | greeter | The time zone of the clock. |
 | `/dev/input/` (listing only), `/sys`, `/run/udev/data` | greeter | libinput's device list and properties. |
 
@@ -429,7 +431,8 @@ For the guest's `begin` see "The guest".
   (`en_US.UTF-8` when that is not a UTF-8 one).
 - **Focus order**: the list, the user name (Other user), the password, the
   session, the layout (several only), Log in, End the guest session (with
-  the guest chosen, while a guest session runs); Tab and Shift+Tab, no trap.
+  the guest chosen, while a guest session runs), the power actions, then the
+  folds and links of an Agent Page; Tab and Shift+Tab, no trap.
   Choosing a user moves focus to the password, the guest or a logged-in user
   to the button, "Other user…" to the user name; Enter in the user name moves
   to the password. A wrong password keeps the user (or typed name) and the
@@ -1047,6 +1050,66 @@ Exit statuses: 0 stopped on request, 1 an error, 2 bad arguments, 3 gave up.
 The greeter's: 4 a connected screen took no mode (counted), 5 no screen is
 connected (not counted).
 
+## Agent Pages
+
+An Agent Page is one HTML file and one CSS file that an AI wrote for this login
+screen, by the Agent Page Standard 0.1. The greeter draws it itself, without a
+browser, a script or the network. `reclogin-page guide` prints everything a
+page may hold, with the limits; the guide and the check are made from the same
+lists (`src/page/spec.rs`, `values.rs`, `motion.rs`).
+
+| File in `src/page/` | What it does |
+|---|---|
+| `html.rs` | Reads the HTML, refuses what is not in the list, plans tables, writes the canonical form. |
+| `syntax.rs`, `css.rs`, `values.rs` | Read the CSS: first into tokens, with every CSS escape turned into its letter, then the rules, then every value. A value the renderer does not understand is an error with its line and column. |
+| `motion.rs` | `@keyframes` and `animation`: the value at a moment, and the bounds of everywhere an element can be. |
+| `layout.rs` | From elements to boxes: Flexbox, Grid, blocks, lines of text, tables, right-to-left. |
+| `verify.rs` | The check of the page as it is laid out: the slots keep their place, and hidden text. |
+| `draw.rs`, `render.rs` | Paint the boxes, then the login controls in the slots. |
+
+The greeter checks a page again each time it starts. A page that does not pass
+is not shown: the shipped page takes its place. F1 changes between the page
+and the built-in screens at any time.
+
+**The controls are safe from the page.** The slots are painted after
+everything else, so nothing on a page is ever above one, and a press on a slot
+never reaches a link under it. The check goes further and refuses a page that
+hides, fades, shrinks, covers or moves away a slot, in every state of the login,
+with every `<details>` open or closed, and with reduced motion.
+
+**Folds and links.** A press, or Tab and then Enter or Space, opens a
+`<details>` or follows a link within the page. A press does not move the focus,
+so what is typed goes on to the password. Before one opens, the greeter works
+out the page as it would be on this screen, in every state of the login: if a
+slot would lose its place, be covered or come in the way of something that
+moves, by the same rules as the check, it stays closed. Elements times the parts of CSS selectors is limited too, so a
+check at the start stays short. A link to `https:` is drawn and does nothing. None of this leaves
+the greeter: no message goes to reclogind.
+
+**Motion.** Keyframes change only opacity, place and colours, so the page is
+laid out as before, and only the part of the screen where something moves is
+painted again (all of it when that part is large or near a control, when a link
+moves, or with a pointer that is drawn into the picture). The greeter draws at
+most 30 pictures a second and spends
+at most a quarter of its time on them, reads keys and messages between any two,
+and draws none while nothing moves, the screens are off, another console is
+shown, or a question or the on-screen keyboard is over the page. An animation
+is refused on a slot, on an element that holds one, and where the element can
+come over one. The place between two keyframes always lies between the two
+(timing curves that go past their end are refused), so the keyframes bound
+every moment.
+`reduced_motion = on` in `/etc/reclogin.conf` is what `prefers-reduced-motion`
+answers with: before the login nobody's own desktop settings can be read. All
+animations are then shown at their end. The other monitors never move.
+
+**Text.** Letters come from the brand's fonts, and what those do not have from
+the fonts in `/usr/share/fonts`, colour emoji too. LevitateOS has fonts there
+for Arabic, Hebrew, Japanese, Chinese, Korean and emoji.
+
+To look at one page: `reclogin-page preview --html FILE --css FILE --brand-dir
+assets/levitateos --preset login`, with `--moment SECONDS` for an animation,
+`--open` for the folds and `--reduced-motion`.
+
 ## The greeter's lock-down
 
 Applied by reclogind in the greeter's process between fork and exec
@@ -1063,7 +1126,7 @@ unconfined and cannot skip it. `--no-sandbox` turns off the items marked *.
 | Limits* | fork–exec | 256 open files, 32 processes and threads for the account. |
 | Nothing inherited | fork–exec | Descriptors 0 (`/dev/null`), 1 and 2 (reclogind's output and error) and 3 (the socket) only; every other one is closed at exec. Empty environment except `RECLOGIN_SOCKET` and `LC_CTYPE`. Always. |
 | Parent death | fork–exec | SIGTERM when reclogind dies, set after the account change (which clears it); a greeter whose reclogind already died does not start. |
-| Files (Landlock)* | fork–exec | Every right the kernel's Landlock knows is handled; only these are allowed, read-only: the brand folder and `../fonts` beside it; `/usr/share/X11/xkb`, `/etc/xkb`, `/usr/share/X11/locale`; `/etc/localtime`, `/usr/share/zoneinfo`; `/dev/input` (listing only); `/sys`, `/run/udev/data`, `/etc/udev/udev.conf`, `/usr/share/libinput`, `/etc/libinput`, `/usr/share/libwacom`, `/etc/libwacom` (libinput and its udev library); the library folders `/lib`, `/lib64`, `/usr/lib`, `/usr/lib64`, `/usr/local/lib`, `/usr/local/lib64`; `/etc/ld.so.cache`, `/etc/ld.so.preload` (glibc), `/etc/ld-musl-x86_64.path` (musl). Execute on two files only: the greeter program and the loader its ELF header names (`/lib64/ld-linux-x86-64.so.2` on glibc, `/lib/ld-musl-x86_64.so.1` on musl). Nothing writable. Paths missing on a system are left out. With ABI 4 TCP is refused too; with ABI 6 abstract sockets and signals outside the greeter. Without Landlock the greeter still starts and reclogind logs that it runs without it. Handles reclogind passes (display, input devices) were opened outside the rules and keep working. |
+| Files (Landlock)* | fork–exec | Every right the kernel's Landlock knows is handled; only these are allowed, read-only: the brand folder and `../fonts` beside it; `/usr/share/fonts`; the Agent Pages in `/var/lib/reclogin/page` and `/var/lib/reclogin/pages`; `/usr/share/X11/xkb`, `/etc/xkb`, `/usr/share/X11/locale`; `/etc/localtime`, `/usr/share/zoneinfo`; `/dev/input` (listing only); `/sys`, `/run/udev/data`, `/etc/udev/udev.conf`, `/usr/share/libinput`, `/etc/libinput`, `/usr/share/libwacom`, `/etc/libwacom` (libinput and its udev library); the library folders `/lib`, `/lib64`, `/usr/lib`, `/usr/lib64`, `/usr/local/lib`, `/usr/local/lib64`; `/etc/ld.so.cache`, `/etc/ld.so.preload` (glibc), `/etc/ld-musl-x86_64.path` (musl). Execute on two files only: the greeter program and the loader its ELF header names (`/lib64/ld-linux-x86-64.so.2` on glibc, `/lib/ld-musl-x86_64.so.1` on musl). Nothing writable. Paths missing on a system are left out. With ABI 4 TCP is refused too; with ABI 6 abstract sockets and signals outside the greeter. Without Landlock the greeter still starts and reclogind logs that it runs without it. Handles reclogind passes (display, input devices) were opened outside the rules and keep working. |
 | No new sockets* | the greeter's start | A seccomp filter (x86_64) the greeter installs right after the checks below, before it reads anything from reclogind or from input: `socket`, `socketpair`, `connect`, `bind`, `listen`, `accept`, `accept4` fail with `EACCES`, so Unix sockets in the file system (the system bus, the log sockets) are out of reach too; `sendmsg`/`recvmsg` on the inherited socket keep working; calls of another ABI (32-bit, x32) end the process. Not for `--render-png`. |
 | Checked by the greeter | its start | Refuses to run as root; refuses to run without no-new-privileges unless started with `--no-sandbox`. |
 

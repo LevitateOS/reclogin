@@ -1,60 +1,71 @@
 //! Pure-Rust Agent Page renderer (`taffy` Flexbox/Grid/Block + `tiny-skia` +
-//! `cosmic-text` + `resvg`) plus drawn-page H16 verification.
+//! `cosmic-text` + `resvg`): the page, and over it the login controls that
+//! the host draws in the slots. [`super::layout`] says where everything is,
+//! [`super::draw`] paints the page's own boxes.
 //!
 //! Renders completely offline inside `reclogin-greeter`'s Landlock/seccomp
 //! sandbox with zero browser, zero JavaScript, and zero C headers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::Result;
 use chrono::Local;
-use taffy::geometry::{Point, Rect as TaffyRect, Size as TaffySize};
-use taffy::prelude::{TaffyAuto, TaffyMaxContent, TaffyMinContent};
-use taffy::style::{
-    AlignItems, AvailableSpace, Dimension, Display, FlexDirection, FlexWrap, GridAutoFlow,
-    GridPlacement, GridTemplateComponent, JustifyContent, LengthPercentage, LengthPercentageAuto,
-    MaxTrackSizingFunction, MinTrackSizingFunction, Overflow, Position, Style as TaffyStyle,
-    TextAlign as TaffyTextAlign, TrackSizingFunction,
-};
-use taffy::style_helpers::{fr, length, percent, repeat};
-use taffy::{NodeId, TaffyTree};
-use tiny_skia::{
-    FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint,
-    Path as SkiaPath, PathBuilder, Pixmap, PixmapPaint, RadialGradient, Rect as SkiaRect,
-    SpreadMode, Stroke, StrokeDash, Transform,
-};
+use taffy::geometry::Size as TaffySize;
+use taffy::style::AvailableSpace;
+use tiny_skia::{FillRule, Paint, Pixmap, Rect as SkiaRect, Stroke, StrokeDash, Transform};
 
-use super::css::{parse_color, parse_length_px, resolve_style, ComputedStyle, Rgba, Stylesheet};
-use super::diagnostics::{Problem, ProblemBag};
-use super::html::{is_safe_local_asset_url, Element, HtmlDoc, Node};
-use super::preview::PreviewPreset;
-use super::spec::find_slot;
+use super::css::{parse_color, parse_length_px, ComputedStyle, Rgba, Stylesheet};
+use super::draw::{self, rounded_rect_path};
+use super::html::{is_safe_local_asset_url, read_link, Element, HtmlDoc, Link, Node};
+use super::layout::{
+    each, fit_intrinsic, intersect, measure_approx, scene, BoxKind, BoxRecord, Build, Measured,
+    PageView, Playing, Rect, Scene,
+};
+use super::verify;
 use crate::brand::{Palette, Rgb};
 use crate::protocol::{MessageKind, PowerAction, RunningSession, State};
-use crate::ui::form::{guest_running, Focus, Form, Row, Screen, Shown};
+use crate::ui::form::{guest_running, Focus, Row, Screen, Shown};
 use crate::ui::paint::icons::{self, Icon};
-use crate::ui::paint::text::{Face, Style as TextStyle};
+use crate::ui::paint::text::{Face, Style as TextStyle, Text};
 use crate::ui::paint::{Area, Look, Painter};
 use crate::ui::screens::login::Line;
-use crate::ui::screens::{self, login, Clock, Target};
+use crate::ui::screens::{self, login, Target};
 use crate::ui::stage::Stage;
 use chrono::{Datelike, TimeZone};
+
+/// What [`LoadedPage::draw_moving`] leaves behind, as in [`Drawn`].
+pub struct Moved {
+    pub next: Option<f32>,
+    pub playing: Playing,
+}
 
 /// Loaded, validated Agent Page ready to draw on every frame with cached assets.
 pub struct LoadedPage {
     pub doc: HtmlDoc,
     pub sheet: Stylesheet,
     /// Decoded PNG assets keyed by `"brand/<file>"` or `"assets/<file>"`.
-    images: BTreeMap<String, Pixmap>,
+    pub(super) images: BTreeMap<String, Pixmap>,
     /// Pre-parsed SVG trees keyed by `"brand/<file>"` or `"assets/<file>"`.
-    svg_assets: BTreeMap<String, resvg::usvg::Tree>,
+    pub(super) svg_assets: BTreeMap<String, resvg::usvg::Tree>,
     /// Pre-parsed inline `<svg>` trees keyed by `(line, column)`.
-    inline_svgs: BTreeMap<(usize, usize), resvg::usvg::Tree>,
+    pub(super) inline_svgs: BTreeMap<(usize, usize), resvg::usvg::Tree>,
     pub has_session_slot: bool,
     pub has_layout_slot: bool,
     pub has_osk_slot: bool,
     pub fingerprint: String,
+}
+
+/// What a frame of the page leaves behind.
+#[derive(Default)]
+pub struct Drawn {
+    pub hits: Vec<(Area, Target)>,
+    /// The summaries and links that can have the focus, in their order.
+    pub stops: Vec<usize>,
+    /// Seconds until the picture changes by itself; `None`: it does not.
+    pub next: Option<f32>,
+    /// When its animations began; `None`: the page itself is not shown.
+    pub playing: Option<Playing>,
 }
 
 impl LoadedPage {
@@ -122,15 +133,184 @@ impl LoadedPage {
         }
     }
 
+    /// The size of a picture in pixels.
+    pub(super) fn picture_size(&self, source: &str) -> Option<(f32, f32)> {
+        let png = self
+            .images
+            .get(source)
+            .map(|p| (p.width() as f32, p.height() as f32));
+        png.or_else(|| {
+            self.svg_assets
+                .get(source)
+                .map(|t| (t.size().width(), t.size().height()))
+        })
+        .filter(|(w, h)| *w > 0.0 && *h > 0.0)
+    }
+
+    /// Where everything on the page is.
+    fn scene(
+        &self,
+        look: &mut Look,
+        (vw, vh): (f32, f32),
+        view: &login::View,
+        page: &PageView,
+    ) -> Result<Scene> {
+        self.scene_in(&build_state_attrs(view, false), look, (vw, vh), view, page)
+    }
+
+    /// The same with the attributes of another state on the root element.
+    fn scene_in(
+        &self,
+        root: &BTreeMap<String, String>,
+        look: &mut Look,
+        (vw, vh): (f32, f32),
+        view: &login::View,
+        page: &PageView,
+    ) -> Result<Scene> {
+        let build = Build {
+            doc: &self.doc,
+            sheet: &self.sheet,
+            vw,
+            vh,
+            root,
+            view: page,
+        };
+        scene(&build, &mut |rec, known, available| {
+            if rec.kind == BoxKind::Slot {
+                let slot = rec.slot_name.as_deref().unwrap_or("");
+                let (w, h) = measure_slot(slot, view, self, vw, vh);
+                let size = TaffySize {
+                    width: known.width.unwrap_or(w),
+                    height: known.height.unwrap_or(h),
+                };
+                return (size, None);
+            }
+            measure_real(rec, known, available, look, self)
+        })
+    }
+
+    /// The person pressed a summary or a link. Opens or closes, or brings
+    /// the target into view; `false`: nothing changed.
+    pub fn activate(
+        &self,
+        look: &mut Look,
+        size: (u32, u32),
+        view: &login::View,
+        page: &mut PageView,
+        uid: usize,
+    ) -> bool {
+        let mut fold = None;
+        let mut target = None;
+        let mut ids: BTreeMap<&str, usize> = BTreeMap::new();
+        each(&self.doc, &mut |el| {
+            if let Some(id) = el.id() {
+                ids.entry(id).or_insert(el.uid);
+            }
+            if el.tag == "details" && el.elements().any(|e| e.tag == "summary" && e.uid == uid) {
+                fold = Some(el.uid);
+            }
+            if el.uid == uid && el.tag == "a" {
+                target = el.attr("href").and_then(|h| read_link(h).ok());
+            }
+        });
+        let mut next = page.clone();
+        if let Some(fold) = fold {
+            if !next.open.remove(&fold) {
+                next.open.insert(fold);
+            }
+        } else if let Some(Link::Page(id)) = target {
+            // A website is never opened: the login screen has no browser,
+            // starts no program and uses no network.
+            let Some(goal) = ids.get(id) else {
+                return false;
+            };
+            self.reveal(look, size, view, &mut next, *goal);
+        }
+        if next == *page || !self.slots_stay(look, size, view, page, &next) {
+            return false;
+        }
+        *page = next;
+        true
+    }
+
+    /// Bring an element into view: open what it is in, and scroll.
+    pub fn reveal(
+        &self,
+        look: &mut Look,
+        size: (u32, u32),
+        view: &login::View,
+        page: &mut PageView,
+        uid: usize,
+    ) {
+        each(&self.doc, &mut |el| {
+            if el.tag == "details" {
+                let mut inside = false;
+                for child in el.elements().filter(|e| e.tag != "summary") {
+                    child.walk(&mut |e| inside |= e.uid == uid);
+                }
+                if inside {
+                    page.open.insert(el.uid);
+                }
+            }
+        });
+        if let Ok(scene) = self.scene(look, (size.0 as f32, size.1 as f32), view, page) {
+            scene.scroll_to(&self.doc, uid, &mut page.scroll);
+        }
+    }
+
+    /// Whether nothing is wrong with a slot after a press that was not wrong
+    /// before it: hidden, faded, disabled, too small, off the screen,
+    /// covered, or in the way of something that moves. The check looked at
+    /// each fold by itself and at usual screens; this is the combination the
+    /// person asks for, on this screen, with the real text. The folds stay as
+    /// they are when the login goes on, so every state is looked at.
+    fn slots_stay(
+        &self,
+        look: &mut Look,
+        size: (u32, u32),
+        view: &login::View,
+        now: &PageView,
+        next: &PageView,
+    ) -> bool {
+        let size = (size.0 as f32, size.1 as f32);
+        let present = build_state_attrs(view, false);
+        let mut states = vec![present.clone()];
+        for state in verify::all_attrs(&self.sheet) {
+            // Also for the person who is chosen here.
+            if let (true, Some(user)) = (state.contains_key("data-user"), present.get("data-user"))
+            {
+                let mut own = state.clone();
+                own.insert("data-user".to_string(), user.clone());
+                if !states.contains(&own) {
+                    states.push(own);
+                }
+            }
+            if !states.contains(&state) {
+                states.push(state);
+            }
+        }
+        states.iter().all(|root| {
+            let mut faults = |page: &PageView| {
+                let scene = self.scene_in(root, look, size, view, page).ok()?;
+                Some(verify::slot_faults(&self.doc, &scene, size.0, size.1))
+            };
+            match (faults(now), faults(next)) {
+                (Some(now), Some(next)) => next.is_subset(&now),
+                _ => false,
+            }
+        })
+    }
+
     /// Render the Agent Page (plus cohesive, host-protected overlays) into `target`.
     pub fn draw(
         &self,
         look: &mut Look,
         target: &mut Pixmap,
         view: &login::View,
-    ) -> Result<Vec<(Area, Target)>> {
-        let (w, h) = (target.width(), target.height());
-        let (vw, vh) = (w as f32, h as f32);
+        page: &PageView,
+    ) -> Result<Drawn> {
+        let (vw, vh) = (target.width() as f32, target.height() as f32);
+        let on = draw::Screen { vw, vh };
 
         // Fill base with brand sunken surface in case the page has transparent edges.
         let base_bg = look.brand.palette.surface_sunken;
@@ -139,95 +319,8 @@ impl LoadedPage {
         ));
 
         let is_overlay = !matches!(view.form.shown(view.state), Shown::Page(_));
-        let state_attrs = build_state_attrs(view, false);
-
-        let mut tree: TaffyTree<NodeKind> = TaffyTree::new();
-        let mut records: Vec<BoxRecord> = Vec::new();
-        let root_style = TaffyStyle {
-            display: Display::Block,
-            size: TaffySize {
-                width: Dimension::length(vw),
-                height: Dimension::length(vh),
-            },
-            ..Default::default()
-        };
-        let root_id = tree.new_leaf_with_context(root_style, NodeKind::Root)?;
-
-        for node in &self.doc.roots {
-            if let Node::Element(el) = node {
-                let child = build_layout_node(
-                    &mut tree,
-                    el,
-                    &[],
-                    &self.sheet,
-                    vw,
-                    vh,
-                    &state_attrs,
-                    None,
-                    &mut records,
-                    Some(look),
-                    Some(view),
-                    self,
-                )?;
-                if let Some(cid) = child {
-                    tree.add_child(root_id, cid)?;
-                }
-            }
-        }
-
-        let available = TaffySize {
-            width: AvailableSpace::Definite(vw),
-            height: AvailableSpace::Definite(vh),
-        };
-        tree.compute_layout_with_measure(
-            root_id,
-            available,
-            |inputs, _node_id, context, _style| {
-                let size = measure_with_look(
-                    inputs.known_dimensions,
-                    inputs.available_space,
-                    context,
-                    &records,
-                    look,
-                    view,
-                    self,
-                    vw,
-                    vh,
-                );
-                taffy::LayoutOutput::from_outer_size(size)
-            },
-        )?;
-
-        let mut paint_list: Vec<PaintItem> = Vec::new();
-        let mut dom_order = 0usize;
-        for &child in tree.children(root_id)?.iter() {
-            collect_paint_items(
-                &tree,
-                child,
-                0.0,
-                0.0,
-                None,
-                1.0,
-                &records,
-                &mut paint_list,
-                &mut dom_order,
-            )?;
-        }
-        paint_list.sort_by_key(|item| (item.z_index, item.order));
-
-        let root_theme = records
-            .iter()
-            .find(|r| r.kind == BoxKind::Element)
-            .map(|r| {
-                SlotTheme::from_style(
-                    &r.style,
-                    look.brand.palette,
-                    r.style.font_size.unwrap_or(16.0),
-                    vw,
-                    vh,
-                )
-            })
-            .unwrap_or_else(|| SlotTheme::from_palette(look.brand.palette));
+        let scene = self.scene(look, (vw, vh), view, page)?;
+        let root_theme = root_theme(&scene, look, vw, vh);
 
         // Paint the Agent Page's root canvas first (background image, gradient,
         // color, border). For protected modal states (`conversation`, `shutdown`,
@@ -238,38 +331,84 @@ impl LoadedPage {
         if is_overlay {
             {
                 let mut painter = look.begin_raw(target);
-                for item in &paint_list {
-                    let rec = &records[item.record_idx];
-                    if rec.kind != BoxKind::Element || !rec.ancestor_ids.is_empty() {
-                        continue;
+                for i in &scene.order {
+                    let rec = &scene.records[*i];
+                    if rec.kind == BoxKind::Element && rec.parent.is_none() {
+                        paint_page_item(self, &mut painter, &scene, *i, on);
                     }
-                    paint_item(self, &mut painter, rec, item, view, vw, vh);
                 }
                 fill_scrim(painter.pixmap_mut(), root_theme.surface_sunken, 155);
             }
             let mut painter =
                 look.begin_overlay(target, root_theme.to_palette(), root_theme.radius);
             screens::draw(&mut painter, view);
-            return Ok(painter.into_hits());
+            return Ok(Drawn {
+                hits: painter.into_hits(),
+                ..Drawn::default()
+            });
         }
 
         let mut painter = look.begin_raw(target);
         let mut session_anchor: Option<(f32, f32, f32, f32, SlotTheme)> = None;
         let mut auth_anchor: Option<(f32, f32, f32, f32, SlotTheme)> = None;
-        for item in &paint_list {
-            let rec = &records[item.record_idx];
-            if rec.kind == BoxKind::Slot {
-                let fs = rec.style.font_size.unwrap_or(16.0);
-                let theme = SlotTheme::from_style(&rec.style, painter.palette(), fs, vw, vh);
-                match rec.slot_name.as_deref() {
-                    Some("session") => {
-                        session_anchor = Some((item.x, item.y, item.w, item.h, theme))
+        // The page first, then the slots: nothing of the page is ever above
+        // a control, at any moment of an animation.
+        let (slots, own): (Vec<usize>, Vec<usize>) = scene
+            .order
+            .iter()
+            .partition(|i| scene.records[**i].kind == BoxKind::Slot);
+        let mut stops: BTreeSet<usize> = BTreeSet::new();
+        let mut ring: Vec<Rect> = Vec::new();
+        for i in own {
+            for (uid, area) in paint_page_item(self, &mut painter, &scene, i, on) {
+                let item = &scene.items[i];
+                let screen = intersect(area, (0.0, 0.0, vw, vh));
+                let seen = item.clip.map_or(screen, |c| intersect(c, screen));
+                let there = seen.2 > 0.5 && seen.3 > 0.5;
+                if there || item.clip.is_some() {
+                    stops.insert(uid);
+                }
+                if there {
+                    if scene.records[i].style.pointer_events.as_deref() != Some("none") {
+                        painter.hit_raw(seen.0, seen.1, seen.2, seen.3, Target::Page(uid));
                     }
-                    Some("auth") => auth_anchor = Some((item.x, item.y, item.w, item.h, theme)),
-                    _ => {}
+                    if page.focus == Some(uid) {
+                        ring.push(seen);
+                    }
                 }
             }
-            paint_item(self, &mut painter, rec, item, view, vw, vh);
+        }
+        for r in ring {
+            draw_focus_ring(&mut painter, r);
+        }
+        for i in slots {
+            let (rec, item) = (&scene.records[i], &scene.items[i]);
+            let fs = rec.style.font_size.unwrap_or(16.0);
+            let theme = SlotTheme::from_style(&rec.style, painter.palette(), fs, vw, vh);
+            // A link under a slot cannot be pressed through it.
+            painter.hit_raw(item.x, item.y, item.w, item.h, Target::Slot);
+            if rec.visible() && item.w > 0.0 && item.h > 0.0 && item.opacity > 0.01 {
+                draw::paint_box(self, painter.pixmap_mut(), rec, item, on);
+                let name = rec.slot_name.as_deref().unwrap_or("");
+                let s = slot_scale(vw, vh);
+                draw_slot(
+                    &mut painter,
+                    name,
+                    view,
+                    self,
+                    &theme,
+                    item.x,
+                    item.y,
+                    item.w,
+                    item.h,
+                    s,
+                );
+            }
+            match rec.slot_name.as_deref() {
+                Some("session") => session_anchor = Some((item.x, item.y, item.w, item.h, theme)),
+                Some("auth") => auth_anchor = Some((item.x, item.y, item.w, item.h, theme)),
+                _ => {}
+            }
         }
 
         // Subtle safety bar at bottom-left if optional layout / osk slots were omitted
@@ -295,14 +434,146 @@ impl LoadedPage {
             draw_session_menu_overlay(&mut painter, view, menu_theme, rect, vw, vh);
         }
 
-        Ok(painter.into_hits())
+        Ok(Drawn {
+            hits: painter.into_hits(),
+            stops: stops.into_iter().collect(),
+            next: scene.next,
+            playing: Some(scene.playing),
+        })
+    }
+
+    /// Draw the next moment of the page's animations into `target`, which
+    /// holds the picture before it, with nothing else changed since. Only the
+    /// part of the screen they move in is painted again, and where things can
+    /// be pressed stays as it was. `None`: that part is large or near a
+    /// control, or a link moves, and [`LoadedPage::draw`] must do it.
+    pub fn draw_moving(
+        &self,
+        look: &mut Look,
+        target: &mut Pixmap,
+        view: &login::View,
+        page: &PageView,
+    ) -> Option<Moved> {
+        let (vw, vh) = (target.width() as f32, target.height() as f32);
+        if view.form.menu().is_some() || !matches!(view.form.shown(view.state), Shown::Page(_)) {
+            return None;
+        }
+        let mut scene = self.scene(look, (vw, vh), view, page).ok()?;
+        // Everywhere the animated boxes can be, with their shadows.
+        let (mut x0, mut y0, mut x1, mut y1) = (vw, vh, 0.0f32, 0.0f32);
+        for (rec, item) in scene
+            .records
+            .iter()
+            .zip(&scene.items)
+            .filter(|(_, item)| item.animated)
+        {
+            // How far a shadow goes is not worked out here.
+            if rec.style.get("box-shadow").is_some_and(|s| s != "none") {
+                return None;
+            }
+            // Letters can stand out of their line, and a long word out of
+            // its box.
+            let mut r = item.reach;
+            let mut by = 6.0;
+            if rec.kind == BoxKind::Text {
+                by += rec
+                    .runs
+                    .iter()
+                    .filter_map(|run| run.style.font_size)
+                    .fold(16.0, f32::max);
+                let over = (draw::text_width(&mut look.text, rec, item) - item.w).max(0.0);
+                r = (r.0 - over, r.1, r.2 + 2.0 * over, r.3);
+            }
+            let r = (r.0 - by, r.1 - by, r.2 + 2.0 * by, r.3 + 2.0 * by);
+            (x0, y0) = (x0.min(r.0), y0.min(r.1));
+            (x1, y1) = (x1.max(r.0 + r.2), y1.max(r.1 + r.3));
+        }
+        let (x0, y0) = (x0.max(0.0).floor(), y0.max(0.0).floor());
+        let (x1, y1) = (x1.min(vw).ceil(), y1.min(vh).ceil());
+        let part = (x0, y0, x1 - x0, y1 - y0);
+        if part.2 < 1.0 || part.3 < 1.0 {
+            // All of it is off the screen.
+            return Some(Moved {
+                next: scene.next,
+                playing: scene.playing,
+            });
+        }
+        let touches = |r: Rect| {
+            let both = intersect(part, r);
+            both.2 > 0.0 && both.3 > 0.0
+        };
+        let bar = !self.has_layout_slot || !self.has_osk_slot;
+        let near_control = scene.records.iter().zip(&scene.items).any(|(rec, item)| {
+            rec.kind == BoxKind::Slot
+                && (rec.style.get("box-shadow").is_some_and(|s| s != "none")
+                    || touches((item.x - 24.0, item.y - 24.0, item.w + 48.0, item.h + 48.0)))
+        });
+        if part.2 * part.3 > 0.5 * vw * vh
+            || near_control
+            || (bar && y1 > vh - (0.1 * vh).max(160.0))
+        {
+            return None;
+        }
+        let paint: Vec<usize> = scene
+            .order
+            .iter()
+            .copied()
+            .filter(|i| {
+                let (rec, item) = (&scene.records[*i], &scene.items[*i]);
+                // Text and shadows can reach past their box.
+                let reaches = rec.kind == BoxKind::Text
+                    || rec.style.get("box-shadow").is_some_and(|s| s != "none");
+                rec.kind != BoxKind::Slot
+                    && (reaches
+                        || touches((item.x - 2.0, item.y - 2.0, item.w + 4.0, item.h + 4.0)))
+            })
+            .collect();
+        for item in &mut scene.items {
+            item.x -= x0;
+            item.y -= y0;
+            item.clip = item.clip.map(|c| (c.0 - x0, c.1 - y0, c.2, c.3));
+        }
+        let mut patch = Pixmap::new(part.2 as u32, part.3 as u32)?;
+        let base = look.brand.palette.surface_sunken;
+        patch.fill(tiny_skia::Color::from_rgba8(base.0, base.1, base.2, 255));
+        {
+            let mut painter = look.begin_raw(&mut patch);
+            let mut ring = Vec::new();
+            for i in paint {
+                for (uid, r) in
+                    paint_page_item(self, &mut painter, &scene, i, draw::Screen { vw, vh })
+                {
+                    if scene.items[i].animated {
+                        return None;
+                    }
+                    let seen = intersect(r, (-x0, -y0, vw, vh));
+                    let seen = scene.items[i].clip.map_or(seen, |c| intersect(c, seen));
+                    if seen.2 > 0.5 && seen.3 > 0.5 && page.focus == Some(uid) {
+                        ring.push(seen);
+                    }
+                }
+            }
+            for r in ring {
+                draw_focus_ring(&mut painter, r);
+            }
+        }
+        let (left, wide) = (x0 as usize * 4, part.2 as usize * 4);
+        let across = target.width() as usize * 4;
+        for (n, row) in patch.data().chunks_exact(wide).enumerate() {
+            let at = (y0 as usize + n) * across + left;
+            target.data_mut()[at..at + wide].copy_from_slice(row);
+        }
+        Some(Moved {
+            next: scene.next,
+            playing: scene.playing,
+        })
     }
 
     /// Render the secondary-monitor ambient screen with `[data-screen="second"]`
-    /// styling, zero interactive slots, and zero hit areas.
+    /// styling, zero interactive slots, and zero hit areas. Nothing moves there.
     pub fn draw_second(&self, look: &mut Look, target: &mut Pixmap, state: &State) -> Result<()> {
-        let (w, h) = (target.width(), target.height());
-        let (vw, vh) = (w as f32, h as f32);
+        let (vw, vh) = (target.width() as f32, target.height() as f32);
+        let on = draw::Screen { vw, vh };
         let base_bg = look.brand.palette.surface_sunken;
         target.fill(tiny_skia::Color::from_rgba8(
             base_bg.0, base_bg.1, base_bg.2, 255,
@@ -313,103 +584,34 @@ impl LoadedPage {
         if guest_running(state) {
             state_attrs.insert("data-guest-running".to_string(), "true".to_string());
         }
-
-        let mut tree: TaffyTree<NodeKind> = TaffyTree::new();
-        let mut records: Vec<BoxRecord> = Vec::new();
-        let root_style = TaffyStyle {
-            display: Display::Block,
-            size: TaffySize {
-                width: Dimension::length(vw),
-                height: Dimension::length(vh),
-            },
-            ..Default::default()
+        let page = PageView::first(&self.doc, state.reduced_motion);
+        let build = Build {
+            doc: &self.doc,
+            sheet: &self.sheet,
+            vw,
+            vh,
+            root: &state_attrs,
+            view: &page,
         };
-        let root_id = tree.new_leaf_with_context(root_style, NodeKind::Root)?;
-        for node in &self.doc.roots {
-            if let Node::Element(el) = node {
-                if let Some(cid) = build_layout_node(
-                    &mut tree,
-                    el,
-                    &[],
-                    &self.sheet,
-                    vw,
-                    vh,
-                    &state_attrs,
-                    None,
-                    &mut records,
-                    None,
-                    None,
-                    self,
-                )? {
-                    tree.add_child(root_id, cid)?;
-                }
+        let scene = scene(&build, &mut |rec, known, available| {
+            if rec.kind == BoxKind::Slot {
+                measure_approx(rec, known, available)
+            } else {
+                measure_real(rec, known, available, look, self)
             }
-        }
-        let available = TaffySize {
-            width: AvailableSpace::Definite(vw),
-            height: AvailableSpace::Definite(vh),
-        };
-        tree.compute_layout_with_measure(root_id, available, |inputs, _, ctx, _| {
-            taffy::LayoutOutput::from_outer_size(measure_approx(
-                inputs.known_dimensions,
-                inputs.available_space,
-                ctx,
-                &records,
-            ))
         })?;
-        let mut paint_list = Vec::new();
-        let mut order = 0usize;
-        for &child in tree.children(root_id)?.iter() {
-            collect_paint_items(
-                &tree,
-                child,
-                0.0,
-                0.0,
-                None,
-                1.0,
-                &records,
-                &mut paint_list,
-                &mut order,
-            )?;
-        }
-        paint_list.sort_by_key(|item| (item.z_index, item.order));
-
-        let root_theme = records
-            .iter()
-            .find(|r| r.kind == BoxKind::Element)
-            .map(|r| {
-                SlotTheme::from_style(
-                    &r.style,
-                    look.brand.palette,
-                    r.style.font_size.unwrap_or(16.0),
-                    vw,
-                    vh,
-                )
-            })
-            .unwrap_or_else(|| SlotTheme::from_palette(look.brand.palette));
-
-        let dummy_form = Form::new(state);
-        let dummy_clock = Clock::at(Local::now(), state.clock_24h);
-        let dummy_view = login::View {
-            state,
-            form: &dummy_form,
-            clock: &dummy_clock,
-        };
+        let root_theme = root_theme(&scene, look, vw, vh);
         let has_second_rule = stylesheet_mentions_screen(&self.sheet, "second");
-
         {
             let mut painter = look.begin_raw(target);
-            for item in &paint_list {
-                let rec = &records[item.record_idx];
-                if rec.kind == BoxKind::Slot {
-                    continue;
-                }
-                if !has_second_rule
-                    && (rec.kind != BoxKind::Element || !rec.ancestor_ids.is_empty())
+            for i in &scene.order {
+                let rec = &scene.records[*i];
+                if rec.kind == BoxKind::Slot
+                    || (!has_second_rule && (rec.kind != BoxKind::Element || rec.parent.is_some()))
                 {
                     continue;
                 }
-                paint_item(self, &mut painter, rec, item, &dummy_view, vw, vh);
+                paint_page_item(self, &mut painter, &scene, *i, on);
             }
             if !has_second_rule {
                 fill_scrim(painter.pixmap_mut(), root_theme.surface_sunken, 125);
@@ -419,6 +621,90 @@ impl LoadedPage {
         screens::second::draw(&mut painter);
         Ok(())
     }
+}
+
+fn root_theme(scene: &Scene, look: &Look, vw: f32, vh: f32) -> SlotTheme {
+    let palette = look.brand.palette;
+    let root = scene.records.iter().find(|r| r.kind == BoxKind::Element);
+    root.map_or_else(
+        || SlotTheme::from_palette(palette),
+        |r| SlotTheme::from_style(&r.style, palette, r.style.font_size.unwrap_or(16.0), vw, vh),
+    )
+}
+
+/// Paint one box of the page itself; gives back where its summaries and
+/// links are.
+fn paint_page_item(
+    page: &LoadedPage,
+    p: &mut Painter,
+    scene: &Scene,
+    i: usize,
+    on: draw::Screen,
+) -> Vec<(usize, Rect)> {
+    let (rec, item) = (&scene.records[i], &scene.items[i]);
+    let mut out = Vec::new();
+    if item.w <= 0.0 || item.h <= 0.0 {
+        return out;
+    }
+    let drawn = rec.visible() && item.opacity > 0.01;
+    match rec.kind {
+        BoxKind::Element => {
+            if drawn {
+                draw::paint_box(page, p.pixmap_mut(), rec, item, on);
+            }
+            if rec.visible() && matches!(rec.tag.as_str(), "summary" | "a") {
+                out.push((rec.uid, (item.x, item.y, item.w, item.h)));
+            }
+        }
+        BoxKind::Image | BoxKind::Svg if drawn => {
+            draw::paint_picture(page, p.pixmap_mut(), rec, item, on);
+        }
+        BoxKind::Marker(open) if drawn => draw::paint_marker(p, rec, item, open),
+        BoxKind::Text if rec.visible() => {
+            let (block, x) = draw::paint_text(p, rec, item);
+            let links: BTreeSet<usize> = rec.runs.iter().filter_map(|r| r.link).collect();
+            // A link with a box of its own has that as its place.
+            for uid in links
+                .into_iter()
+                .filter(|uid| scene.element(*uid).is_none())
+            {
+                for (lx, ly, w, h) in Text::places(&block, |n| {
+                    rec.runs.get(n).is_some_and(|r| r.link == Some(uid))
+                }) {
+                    out.push((uid, (x + lx, item.y + ly, w, h)));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The focus on a summary or link: a light and a dark line in the colours of
+/// the system, so it shows on every page.
+fn draw_focus_ring(p: &mut Painter, (x, y, w, h): Rect) {
+    let palette = p.palette();
+    stroke_rrect(
+        p,
+        x - 5.0,
+        y - 3.0,
+        w + 10.0,
+        h + 6.0,
+        0.0,
+        1.0,
+        palette.surface_sunken,
+    );
+    stroke_rrect(
+        p,
+        x - 4.0,
+        y - 2.0,
+        w + 8.0,
+        h + 4.0,
+        0.0,
+        2.0,
+        palette.accent,
+    );
+    stroke_rrect(p, x - 2.0, y, w + 4.0, h, 0.0, 1.0, palette.surface_sunken);
 }
 
 fn fill_scrim(pixmap: &mut Pixmap, color: Rgb, alpha: u8) {
@@ -442,281 +728,10 @@ fn stylesheet_mentions_screen(sheet: &Stylesheet, screen_name: &str) -> bool {
     })
 }
 
-/// Drawn-page H16 verification across three standard login screen viewports
-/// and the key states ([`PreviewPreset::VERIFY_STATES`]), among them every
-/// state in which reclogin says what it waits for: a page cannot hide those
-/// words, because they are drawn in the `auth` slot. Checks that every declared slot stays visible, enabled, inside
-/// viewport bounds, meets its minimum dimensions, and is not covered by an
-/// opaque element painted later.
-pub fn verify_drawn(doc: &HtmlDoc, sheet: &Stylesheet, errors: &mut ProblemBag) {
-    let viewports = [(1920.0f32, 1080.0f32), (1280.0, 800.0), (1024.0, 768.0)];
-    let now = Local::now();
-    let empty_page = LoadedPage {
-        doc: doc.clone(),
-        sheet: sheet.clone(),
-        images: BTreeMap::new(),
-        svg_assets: BTreeMap::new(),
-        inline_svgs: BTreeMap::new(),
-        has_session_slot: doc.slots.contains_key("session"),
-        has_layout_slot: doc.slots.contains_key("layout"),
-        has_osk_slot: doc.slots.contains_key("osk"),
-        fingerprint: String::new(),
-    };
-
-    for preset in PreviewPreset::VERIFY_STATES {
-        let state_name = preset.as_str();
-        let (sample_state, sample_form, _) = preset.build(None, now);
-        let sample_clock = Clock::at(now, sample_state.clock_24h);
-        let view = login::View {
-            state: &sample_state,
-            form: &sample_form,
-            clock: &sample_clock,
-        };
-        let state_attrs = build_state_attrs(&view, false);
-
-        for (vw, vh) in viewports {
-            let vp_label = format!("{}x{}", vw as u32, vh as u32);
-            let Ok(mut tree) = build_verify_tree(doc, sheet, vw, vh, &state_attrs, &empty_page)
-            else {
-                continue;
-            };
-            let (root_id, records) = tree.1;
-            let available = TaffySize {
-                width: AvailableSpace::Definite(vw),
-                height: AvailableSpace::Definite(vh),
-            };
-            if tree
-                .0
-                .compute_layout_with_measure(root_id, available, |inputs, _, ctx, _| {
-                    taffy::LayoutOutput::from_outer_size(measure_approx(
-                        inputs.known_dimensions,
-                        inputs.available_space,
-                        ctx,
-                        &records,
-                    ))
-                })
-                .is_err()
-            {
-                continue;
-            }
-            let mut paint_list = Vec::new();
-            let mut order = 0usize;
-            if let Ok(children) = tree.0.children(root_id) {
-                for child in children {
-                    let _ = collect_paint_items(
-                        &tree.0,
-                        child,
-                        0.0,
-                        0.0,
-                        None,
-                        1.0,
-                        &records,
-                        &mut paint_list,
-                        &mut order,
-                    );
-                }
-            }
-            paint_list.sort_by_key(|item| (item.z_index, item.order));
-
-            let mut seen_slots = std::collections::BTreeSet::new();
-            for (idx, item) in paint_list.iter().enumerate() {
-                let rec = &records[item.record_idx];
-                if rec.kind != BoxKind::Slot {
-                    continue;
-                }
-                let Some(slot_name) = rec.slot_name.as_deref() else {
-                    continue;
-                };
-                seen_slots.insert(slot_name.to_string());
-                let Some(def) = find_slot(slot_name) else {
-                    continue;
-                };
-                let (x, y, w, h) = (item.x, item.y, item.w, item.h);
-                if rec.style.visibility.as_deref() == Some("hidden") {
-                    errors.push(
-                        Problem::new(
-                            "slot-hidden",
-                            format!(
-                                "At {vp_label} (state `{state_name}`), protected slot `<ap-slot name=\"{slot_name}\">` has `visibility: hidden`."
-                            ),
-                            rec.line,
-                            rec.column,
-                        )
-                        .with_param("slot", slot_name)
-                        .with_param("state", state_name),
-                    );
-                }
-                if rec.style.pointer_events.as_deref() == Some("none") {
-                    errors.push(
-                        Problem::new(
-                            "slot-disabled",
-                            format!(
-                                "At {vp_label} (state `{state_name}`), protected slot `<ap-slot name=\"{slot_name}\">` has `pointer-events: none`."
-                            ),
-                            rec.line,
-                            rec.column,
-                        )
-                        .with_param("slot", slot_name)
-                        .with_param("state", state_name),
-                    );
-                }
-                if w < def.min_w - 0.5 || h < def.min_h - 0.5 {
-                    errors.push(
-                        Problem::new(
-                            "slot-too-small",
-                            format!(
-                                "At {vp_label} (state `{state_name}`), protected slot `<ap-slot name=\"{slot_name}\">` is {w:.0}×{h:.0}px (minimum {}×{}px).",
-                                def.min_w as u32, def.min_h as u32
-                            ),
-                            rec.line,
-                            rec.column,
-                        )
-                        .with_param("slot", slot_name)
-                        .with_param("state", state_name),
-                    );
-                }
-                if x < -1.0 || y < -1.0 || x + w > vw + 1.0 || y + h > vh + 1.0 {
-                    errors.push(
-                        Problem::new(
-                            "slot-offscreen",
-                            format!(
-                                "At {vp_label} (state `{state_name}`), protected slot `<ap-slot name=\"{slot_name}\">` extends outside the viewport ({x:.0},{y:.0}..{:.0},{:.0}).",
-                                x + w,
-                                y + h
-                            ),
-                            rec.line,
-                            rec.column,
-                        )
-                        .with_param("slot", slot_name)
-                        .with_param("state", state_name),
-                    );
-                }
-                if item.effective_opacity < 0.85 {
-                    errors.push(
-                        Problem::new(
-                            "slot-faded",
-                            format!(
-                                "At {vp_label} (state `{state_name}`), protected slot `<ap-slot name=\"{slot_name}\">` has effective opacity {:.2} (minimum 0.85).",
-                                item.effective_opacity
-                            ),
-                            rec.line,
-                            rec.column,
-                        )
-                        .with_param("slot", slot_name)
-                        .with_param("state", state_name),
-                    );
-                }
-                // Check if any opaque painted box later in stacking order covers >= 15% of the slot.
-                let slot_area = (w * h).max(1.0);
-                for later in &paint_list[idx + 1..] {
-                    let lrec = &records[later.record_idx];
-                    if lrec.ancestor_ids.contains(&item.record_idx) {
-                        continue;
-                    }
-                    let is_opaque_cover = match lrec.kind {
-                        BoxKind::Image | BoxKind::Svg => later.effective_opacity >= 0.4,
-                        BoxKind::Element => lrec.has_opaque_background(later.effective_opacity),
-                        BoxKind::Slot | BoxKind::Text => true,
-                    };
-                    if !is_opaque_cover {
-                        continue;
-                    }
-                    let ix0 = x.max(later.x);
-                    let iy0 = y.max(later.y);
-                    let ix1 = (x + w).min(later.x + later.w);
-                    let iy1 = (y + h).min(later.y + later.h);
-                    if ix1 > ix0 && iy1 > iy0 {
-                        let cover = ((ix1 - ix0) * (iy1 - iy0)) / slot_area;
-                        if cover >= 0.15 {
-                            errors.push(
-                                Problem::new(
-                                    "slot-covered",
-                                    format!(
-                                        "At {vp_label} (state `{state_name}`), protected slot `<ap-slot name=\"{slot_name}\">` is {:.0}% covered by `<{}>` (line {}). Move or lower the covering element.",
-                                        cover * 100.0,
-                                        lrec.tag,
-                                        lrec.line
-                                    ),
-                                    rec.line,
-                                    rec.column,
-                                )
-                                .with_param("slot", slot_name)
-                                .with_param("state", state_name),
-                            );
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // Ensure no state selector (`display: none`) hid a declared slot.
-            for (slot_name, loc) in &doc.slots {
-                if !seen_slots.contains(slot_name) {
-                    errors.push(
-                        Problem::new(
-                            "slot-hidden",
-                            format!(
-                                "At {vp_label} (state `{state_name}`), protected slot `<ap-slot name=\"{slot_name}\">` is hidden (`display: none` on the slot or an ancestor)."
-                            ),
-                            loc.line,
-                            loc.column,
-                        )
-                        .with_param("slot", slot_name.as_str())
-                        .with_param("state", state_name),
-                    );
-                }
-            }
-        }
-    }
-}
-
-type VerifyTree = (TaffyTree<NodeKind>, (NodeId, Vec<BoxRecord>));
-
-fn build_verify_tree(
-    doc: &HtmlDoc,
-    sheet: &Stylesheet,
-    vw: f32,
-    vh: f32,
-    state_attrs: &BTreeMap<String, String>,
-    page: &LoadedPage,
-) -> Result<VerifyTree> {
-    let mut tree: TaffyTree<NodeKind> = TaffyTree::new();
-    let mut records: Vec<BoxRecord> = Vec::new();
-    let root_id = tree.new_leaf_with_context(
-        TaffyStyle {
-            display: Display::Block,
-            size: TaffySize {
-                width: Dimension::length(vw),
-                height: Dimension::length(vh),
-            },
-            ..Default::default()
-        },
-        NodeKind::Root,
-    )?;
-    for node in &doc.roots {
-        if let Node::Element(el) = node {
-            if let Some(cid) = build_layout_node(
-                &mut tree,
-                el,
-                &[],
-                sheet,
-                vw,
-                vh,
-                state_attrs,
-                None,
-                &mut records,
-                None,
-                None,
-                page,
-            )? {
-                tree.add_child(root_id, cid)?;
-            }
-        }
-    }
-    Ok((tree, (root_id, records)))
-}
-
-fn build_state_attrs(view: &login::View, second_screen: bool) -> BTreeMap<String, String> {
+pub(super) fn build_state_attrs(
+    view: &login::View,
+    second_screen: bool,
+) -> BTreeMap<String, String> {
     let mut attrs = BTreeMap::new();
     let screen = if second_screen {
         "second"
@@ -849,989 +864,51 @@ fn load_asset_url(
 }
 
 // ---------------------------------------------------------------------------
-// Layout tree construction
+// Sizes
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BoxKind {
-    Element,
-    Text,
-    Image,
-    Svg,
-    Slot,
-}
-
-#[derive(Debug, Clone)]
-enum NodeKind {
-    Root,
-    Box(usize),
-}
-
-struct BoxRecord {
-    tag: String,
-    kind: BoxKind,
-    style: ComputedStyle,
-    text: Option<String>,
-    img_src: Option<String>,
-    slot_name: Option<String>,
-    svg_key: Option<(usize, usize)>,
-    line: usize,
-    column: usize,
-    z_index: i32,
-    opacity: f32,
-    clips: bool,
-    ancestor_ids: Vec<usize>,
-}
-
-impl BoxRecord {
-    fn has_opaque_background(&self, effective_opacity: f32) -> bool {
-        if effective_opacity < 0.4 {
-            return false;
-        }
-        if let Some(bg) = self.style.background_color {
-            if bg.a >= 160 {
-                return true;
-            }
-        }
-        if let Some(bg) = self.style.get_resolved("background") {
-            let lower = bg.to_ascii_lowercase();
-            if lower.contains("gradient(") || lower.contains("url(") {
-                return true;
-            }
-        }
-        if self.style.get("background-image").is_some() {
-            return true;
-        }
-        false
-    }
-}
-
-struct PaintItem {
-    record_idx: usize,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    clip: Option<(f32, f32, f32, f32)>,
-    effective_opacity: f32,
-    z_index: i32,
-    order: usize,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_layout_node(
-    tree: &mut TaffyTree<NodeKind>,
-    el: &Element,
-    ancestors: &[&Element],
-    sheet: &Stylesheet,
-    vw: f32,
-    vh: f32,
-    state_attrs: &BTreeMap<String, String>,
-    parent_style: Option<&ComputedStyle>,
-    records: &mut Vec<BoxRecord>,
-    _look: Option<&mut Look>,
-    _view: Option<&login::View>,
-    page: &LoadedPage,
-) -> Result<Option<NodeId>> {
-    let mut chain = ancestors.to_vec();
-    chain.push(el);
-    let style = resolve_style(&chain, sheet, vw, vh, state_attrs, parent_style);
-    if style.display.as_deref() == Some("none") {
-        return Ok(None);
-    }
-
-    let kind = match el.tag.as_str() {
-        "ap-slot" => BoxKind::Slot,
-        "img" => BoxKind::Image,
-        "svg" => BoxKind::Svg,
-        _ => BoxKind::Element,
-    };
-
-    let ancestor_ids: Vec<usize> = Vec::new();
-    let rec_idx = records.len();
-    let z_index = style
-        .get_resolved("z-index")
-        .and_then(|s| s.trim().parse::<i32>().ok())
-        .unwrap_or(0);
-    let opacity = style.opacity.unwrap_or(1.0);
-    let clips = matches!(
-        style.get_resolved("overflow").as_deref(),
-        Some("hidden") | Some("clip")
-    );
-
-    records.push(BoxRecord {
-        tag: el.tag.clone(),
-        kind,
-        style: style.clone(),
-        text: None,
-        img_src: (kind == BoxKind::Image)
-            .then(|| el.attr("src").map(str::to_string))
-            .flatten(),
-        slot_name: (kind == BoxKind::Slot)
-            .then(|| el.attr("name").map(str::to_string))
-            .flatten(),
-        svg_key: (kind == BoxKind::Svg).then_some((el.line, el.column)),
-        line: el.line,
-        column: el.column,
-        z_index,
-        opacity,
-        clips,
-        ancestor_ids,
-    });
-
-    let mut tstyle = to_taffy_style(&style, &el.tag, vw, vh);
-    if kind == BoxKind::Element && el.tag == "hr" {
-        if matches!(tstyle.size.height, Dimension::AUTO) {
-            tstyle.size.height = Dimension::length(1.0);
-        }
-        if matches!(tstyle.size.width, Dimension::AUTO) {
-            tstyle.size.width = Dimension::percent(1.0);
-        }
-    }
-
-    if kind != BoxKind::Element {
-        let id = tree.new_leaf_with_context(tstyle, NodeKind::Box(rec_idx))?;
-        let _ = page;
-        return Ok(Some(id));
-    }
-
-    let node_id = tree.new_leaf_with_context(tstyle, NodeKind::Box(rec_idx))?;
-    let mut children = Vec::new();
-
-    for child in &el.children {
-        match child {
-            Node::Text(raw) => {
-                let text = collapse_ws(raw, style.get("white-space"));
-                if text.is_empty() {
-                    continue;
-                }
-                let text_rec = records.len();
-                records.push(BoxRecord {
-                    tag: "#text".to_string(),
-                    kind: BoxKind::Text,
-                    style: style.clone(),
-                    text: Some(transform_text(&text, style.get("text-transform"))),
-                    img_src: None,
-                    slot_name: None,
-                    svg_key: None,
-                    line: el.line,
-                    column: el.column,
-                    z_index: 0,
-                    opacity: 1.0,
-                    clips: false,
-                    ancestor_ids: vec![rec_idx],
-                });
-                let tid =
-                    tree.new_leaf_with_context(TaffyStyle::default(), NodeKind::Box(text_rec))?;
-                children.push(tid);
-            }
-            Node::Element(cel) => {
-                if let Some(cid) = build_layout_node(
-                    tree,
-                    cel,
-                    &chain,
-                    sheet,
-                    vw,
-                    vh,
-                    state_attrs,
-                    Some(&style),
-                    records,
-                    None,
-                    None,
-                    page,
-                )? {
-                    if let Some(NodeKind::Box(child_rec_idx)) = tree.get_node_context(cid) {
-                        records[*child_rec_idx].ancestor_ids.push(rec_idx);
-                    }
-                    children.push(cid);
-                }
-            }
-        }
-    }
-    if !children.is_empty() {
-        tree.set_children(node_id, &children)?;
-    }
-    Ok(Some(node_id))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_paint_items(
-    tree: &TaffyTree<NodeKind>,
-    node: NodeId,
-    parent_x: f32,
-    parent_y: f32,
-    parent_clip: Option<(f32, f32, f32, f32)>,
-    parent_opacity: f32,
-    records: &[BoxRecord],
-    out: &mut Vec<PaintItem>,
-    order: &mut usize,
-) -> Result<()> {
-    let layout = tree.layout(node)?;
-    let x = parent_x + layout.location.x;
-    let y = parent_y + layout.location.y;
-    let w = layout.size.width;
-    let h = layout.size.height;
-
-    let mut next_clip = parent_clip;
-    let mut next_opacity = parent_opacity;
-
-    if let Some(NodeKind::Box(rec_idx)) = tree.get_node_context(node) {
-        let rec = &records[*rec_idx];
-        next_opacity = parent_opacity * rec.opacity;
-        if rec.clips {
-            let own = (x, y, w, h);
-            next_clip = Some(match parent_clip {
-                Some(p) => intersect_rect(p, own),
-                None => own,
-            });
-        }
-        let my_order = *order;
-        *order += 1;
-        out.push(PaintItem {
-            record_idx: *rec_idx,
-            x,
-            y,
-            w,
-            h,
-            clip: parent_clip,
-            effective_opacity: next_opacity,
-            z_index: rec.z_index,
-            order: my_order,
-        });
-    }
-
-    for child in tree.children(node)? {
-        collect_paint_items(
-            tree,
-            child,
-            x,
-            y,
-            next_clip,
-            next_opacity,
-            records,
-            out,
-            order,
-        )?;
-    }
-    Ok(())
-}
-
-fn intersect_rect(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
-    let x0 = a.0.max(b.0);
-    let y0 = a.1.max(b.1);
-    let x1 = (a.0 + a.2).min(b.0 + b.2);
-    let y1 = (a.1 + a.3).min(b.1 + b.3);
-    (x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
-}
-
-// ---------------------------------------------------------------------------
-// CSS -> Taffy style conversion
-
-fn to_taffy_style(cs: &ComputedStyle, tag: &str, vw: f32, vh: f32) -> TaffyStyle {
-    let mut s = TaffyStyle::default();
-    let fs = cs.font_size.unwrap_or(16.0);
-
-    let default_display = match tag {
-        "span" | "strong" | "em" | "b" | "i" | "small" | "code" | "img" | "svg" => Display::Flex,
-        _ => Display::Block,
-    };
-    s.display = match cs.get_resolved("display").as_deref() {
-        Some("flex") | Some("inline-flex") => Display::Flex,
-        Some("grid") | Some("inline-grid") => Display::Grid,
-        Some("none") => Display::None,
-        Some("block") | Some("inline-block") => Display::Block,
-        _ => default_display,
-    };
-
-    s.position = match cs.get_resolved("position").as_deref() {
-        Some("absolute") => Position::Absolute,
-        _ => Position::Relative,
-    };
-
-    if let Some(ov) = cs.get_resolved("overflow") {
-        let o = match ov.as_str() {
-            "hidden" => Overflow::Hidden,
-            "clip" => Overflow::Clip,
-            _ => Overflow::Visible,
-        };
-        s.overflow = Point { x: o, y: o };
-    }
-
-    s.flex_direction = match cs.get_resolved("flex-direction").as_deref() {
-        Some("column") => FlexDirection::Column,
-        Some("row-reverse") => FlexDirection::RowReverse,
-        Some("column-reverse") => FlexDirection::ColumnReverse,
-        _ => FlexDirection::Row,
-    };
-    s.flex_wrap = match cs.get_resolved("flex-wrap").as_deref() {
-        Some("wrap") => FlexWrap::Wrap,
-        Some("wrap-reverse") => FlexWrap::WrapReverse,
-        _ => FlexWrap::NoWrap,
-    };
-    if let Some(flex) = cs.get_resolved("flex") {
-        let parts: Vec<&str> = flex.split_whitespace().collect();
-        if let Some(first) = parts.first() {
-            if let Ok(grow) = first.parse::<f32>() {
-                s.flex_grow = grow;
-                s.flex_shrink = 1.0;
-                s.flex_basis = Dimension::length(0.0);
-            } else if *first == "none" {
-                s.flex_grow = 0.0;
-                s.flex_shrink = 0.0;
-                s.flex_basis = Dimension::AUTO;
-            }
-        }
-        if let Some(second) = parts.get(1).and_then(|p| p.parse::<f32>().ok()) {
-            s.flex_shrink = second;
-        }
-        if let Some(third) = parts.get(2) {
-            if let Some(d) = parse_dim(third, fs, vw, vh) {
-                s.flex_basis = d;
-            }
-        }
-    }
-    if let Some(v) = cs
-        .get_resolved("flex-grow")
-        .and_then(|x| x.parse::<f32>().ok())
-    {
-        s.flex_grow = v;
-    }
-    if let Some(v) = cs
-        .get_resolved("flex-shrink")
-        .and_then(|x| x.parse::<f32>().ok())
-    {
-        s.flex_shrink = v;
-    }
-    if let Some(v) = cs
-        .get_resolved("flex-basis")
-        .and_then(|x| parse_dim(&x, fs, vw, vh))
-    {
-        s.flex_basis = v;
-    }
-
-    s.align_items = cs
-        .get_resolved("align-items")
-        .or_else(|| cs.get_resolved("place-items"))
-        .and_then(|v| parse_align_items(&v))
-        .unwrap_or(AlignItems::NORMAL);
-    s.align_self = cs
-        .get_resolved("align-self")
-        .or_else(|| cs.get_resolved("place-self"))
-        .and_then(|v| parse_align_items(&v));
-    s.justify_items = cs
-        .get_resolved("justify-items")
-        .and_then(|v| parse_align_items(&v))
-        .unwrap_or(AlignItems::NORMAL);
-    s.justify_self = cs
-        .get_resolved("justify-self")
-        .and_then(|v| parse_align_items(&v));
-    s.justify_content = cs
-        .get_resolved("justify-content")
-        .or_else(|| cs.get_resolved("place-content"))
-        .and_then(|v| parse_justify_content(&v))
-        .unwrap_or(JustifyContent::NORMAL);
-    s.align_content = cs
-        .get_resolved("align-content")
-        .and_then(|v| parse_justify_content(&v))
-        .unwrap_or(JustifyContent::NORMAL);
-
-    if let Some(gap) = cs.get_resolved("gap") {
-        let parts: Vec<&str> = gap.split_whitespace().collect();
-        if let Some(r) = parts.first().and_then(|p| parse_lp(p, fs, vw, vh)) {
-            s.gap.height = r;
-            s.gap.width = parts
-                .get(1)
-                .and_then(|p| parse_lp(p, fs, vw, vh))
-                .unwrap_or(r);
-        }
-    }
-    if let Some(v) = cs
-        .get_resolved("row-gap")
-        .and_then(|x| parse_lp(&x, fs, vw, vh))
-    {
-        s.gap.height = v;
-    }
-    if let Some(v) = cs
-        .get_resolved("column-gap")
-        .and_then(|x| parse_lp(&x, fs, vw, vh))
-    {
-        s.gap.width = v;
-    }
-
-    // CSS Grid
-    if let Some(cols) = cs.get_resolved("grid-template-columns") {
-        s.grid_template_columns = parse_grid_tracks(&cols, fs, vw, vh);
-    }
-    if let Some(rows) = cs.get_resolved("grid-template-rows") {
-        s.grid_template_rows = parse_grid_tracks(&rows, fs, vw, vh);
-    }
-    if let Some(flow) = cs.get_resolved("grid-auto-flow") {
-        s.grid_auto_flow = match flow.as_str() {
-            "column" => GridAutoFlow::Column,
-            "row dense" => GridAutoFlow::RowDense,
-            "column dense" => GridAutoFlow::ColumnDense,
-            _ => GridAutoFlow::Row,
-        };
-    }
-    if let Some(gc) = cs.get_resolved("grid-column") {
-        s.grid_column = parse_grid_line(&gc);
-    }
-    if let Some(gr) = cs.get_resolved("grid-row") {
-        s.grid_row = parse_grid_line(&gr);
-    }
-
-    // Size
-    if let Some(v) = cs
-        .get_resolved("width")
-        .and_then(|x| parse_dim(&x, fs, vw, vh))
-    {
-        s.size.width = v;
-    }
-    if let Some(v) = cs
-        .get_resolved("height")
-        .and_then(|x| parse_dim(&x, fs, vw, vh))
-    {
-        s.size.height = v;
-    }
-    if let Some(v) = cs
-        .get_resolved("min-width")
-        .and_then(|x| parse_lpa(&x, fs, vw, vh))
-    {
-        s.min_size.width = v;
-    }
-    if let Some(v) = cs
-        .get_resolved("min-height")
-        .and_then(|x| parse_lpa(&x, fs, vw, vh))
-    {
-        s.min_size.height = v;
-    }
-    if let Some(v) = cs
-        .get_resolved("max-width")
-        .and_then(|x| parse_lpa(&x, fs, vw, vh))
-    {
-        s.max_size.width = v;
-    }
-    if let Some(v) = cs
-        .get_resolved("max-height")
-        .and_then(|x| parse_lpa(&x, fs, vw, vh))
-    {
-        s.max_size.height = v;
-    }
-    if let Some(ar) = cs.get_resolved("aspect-ratio") {
-        if let Some((a, b)) = ar.split_once('/') {
-            if let (Ok(n), Ok(d)) = (a.trim().parse::<f32>(), b.trim().parse::<f32>()) {
-                if d > 0.0 {
-                    s.aspect_ratio = Some(n / d);
-                }
-            }
-        } else if let Ok(r) = ar.trim().parse::<f32>() {
-            s.aspect_ratio = Some(r);
-        }
-    }
-
-    // Inset / positioning
-    if let Some(inset) = cs.get_resolved("inset") {
-        s.inset = parse_rect_lpa(&inset, fs, vw, vh);
-    }
-    if let Some(v) = cs
-        .get_resolved("top")
-        .and_then(|x| parse_lpa(&x, fs, vw, vh))
-    {
-        s.inset.top = v;
-    }
-    if let Some(v) = cs
-        .get_resolved("right")
-        .and_then(|x| parse_lpa(&x, fs, vw, vh))
-    {
-        s.inset.right = v;
-    }
-    if let Some(v) = cs
-        .get_resolved("bottom")
-        .and_then(|x| parse_lpa(&x, fs, vw, vh))
-    {
-        s.inset.bottom = v;
-    }
-    if let Some(v) = cs
-        .get_resolved("left")
-        .and_then(|x| parse_lpa(&x, fs, vw, vh))
-    {
-        s.inset.left = v;
-    }
-
-    // Margin & padding
-    if let Some(m) = cs.get_resolved("margin") {
-        s.margin = parse_rect_lpa(&m, fs, vw, vh);
-    }
-    if let Some(v) = cs
-        .get_resolved("margin-top")
-        .and_then(|x| parse_lpa(&x, fs, vw, vh))
-    {
-        s.margin.top = v;
-    }
-    if let Some(v) = cs
-        .get_resolved("margin-right")
-        .and_then(|x| parse_lpa(&x, fs, vw, vh))
-    {
-        s.margin.right = v;
-    }
-    if let Some(v) = cs
-        .get_resolved("margin-bottom")
-        .and_then(|x| parse_lpa(&x, fs, vw, vh))
-    {
-        s.margin.bottom = v;
-    }
-    if let Some(v) = cs
-        .get_resolved("margin-left")
-        .and_then(|x| parse_lpa(&x, fs, vw, vh))
-    {
-        s.margin.left = v;
-    }
-
-    if let Some(p) = cs.get_resolved("padding") {
-        s.padding = parse_rect_lp(&p, fs, vw, vh);
-    }
-    if let Some(v) = cs
-        .get_resolved("padding-top")
-        .and_then(|x| parse_lp(&x, fs, vw, vh))
-    {
-        s.padding.top = v;
-    }
-    if let Some(v) = cs
-        .get_resolved("padding-right")
-        .and_then(|x| parse_lp(&x, fs, vw, vh))
-    {
-        s.padding.right = v;
-    }
-    if let Some(v) = cs
-        .get_resolved("padding-bottom")
-        .and_then(|x| parse_lp(&x, fs, vw, vh))
-    {
-        s.padding.bottom = v;
-    }
-    if let Some(v) = cs
-        .get_resolved("padding-left")
-        .and_then(|x| parse_lp(&x, fs, vw, vh))
-    {
-        s.padding.left = v;
-    }
-
-    // Border widths (all sides, plus per-side overrides)
-    let all_bw = parse_border_width(cs, fs, vw, vh).unwrap_or(0.0);
-    let side_w = |prop: &str| parse_side_border(cs, prop, fs, vw, vh).map_or(all_bw, |(w, _, _)| w);
-    let bt = side_w("border-top");
-    let br = side_w("border-right");
-    let bb = side_w("border-bottom");
-    let bl = side_w("border-left");
-    if bt > 0.0 || br > 0.0 || bb > 0.0 || bl > 0.0 {
-        s.border = TaffyRect {
-            top: LengthPercentage::length(bt),
-            right: LengthPercentage::length(br),
-            bottom: LengthPercentage::length(bb),
-            left: LengthPercentage::length(bl),
-        };
-    }
-
-    // Text alignment
-    s.text_align = match cs.get_resolved("text-align").as_deref() {
-        Some("center") => TaffyTextAlign::LegacyCenter,
-        Some("right") | Some("end") => TaffyTextAlign::LegacyRight,
-        Some("left") | Some("start") => TaffyTextAlign::LegacyLeft,
-        _ => TaffyTextAlign::Auto,
-    };
-
-    s
-}
-
-fn parse_dim(raw: &str, fs: f32, vw: f32, vh: f32) -> Option<Dimension> {
-    let s = raw.trim().to_ascii_lowercase();
-    if s == "auto" {
-        return Some(Dimension::AUTO);
-    }
-    if let Some(p) = s.strip_suffix('%') {
-        return p
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .map(|v| Dimension::percent(v / 100.0));
-    }
-    parse_length_px(&s, fs, vw, vh).map(Dimension::length)
-}
-
-fn parse_lp(raw: &str, fs: f32, vw: f32, vh: f32) -> Option<LengthPercentage> {
-    let s = raw.trim().to_ascii_lowercase();
-    if let Some(p) = s.strip_suffix('%') {
-        return p
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .map(|v| LengthPercentage::percent(v / 100.0));
-    }
-    parse_length_px(&s, fs, vw, vh).map(LengthPercentage::length)
-}
-
-fn parse_lpa(raw: &str, fs: f32, vw: f32, vh: f32) -> Option<LengthPercentageAuto> {
-    let s = raw.trim().to_ascii_lowercase();
-    if s == "auto" {
-        return Some(LengthPercentageAuto::AUTO);
-    }
-    if let Some(p) = s.strip_suffix('%') {
-        return p
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .map(|v| LengthPercentageAuto::percent(v / 100.0));
-    }
-    parse_length_px(&s, fs, vw, vh).map(LengthPercentageAuto::length)
-}
-
-fn parse_rect_lp(raw: &str, fs: f32, vw: f32, vh: f32) -> TaffyRect<LengthPercentage> {
-    let vals: Vec<LengthPercentage> = split_css_tokens(raw)
-        .into_iter()
-        .filter_map(|t| parse_lp(&t, fs, vw, vh))
-        .collect();
-    match vals.as_slice() {
-        [a] => TaffyRect {
-            top: *a,
-            right: *a,
-            bottom: *a,
-            left: *a,
-        },
-        [v, h] => TaffyRect {
-            top: *v,
-            right: *h,
-            bottom: *v,
-            left: *h,
-        },
-        [t, h, b] => TaffyRect {
-            top: *t,
-            right: *h,
-            bottom: *b,
-            left: *h,
-        },
-        [t, r, b, l] => TaffyRect {
-            top: *t,
-            right: *r,
-            bottom: *b,
-            left: *l,
-        },
-        _ => TaffyRect::zero(),
-    }
-}
-
-fn parse_rect_lpa(raw: &str, fs: f32, vw: f32, vh: f32) -> TaffyRect<LengthPercentageAuto> {
-    let vals: Vec<LengthPercentageAuto> = split_css_tokens(raw)
-        .into_iter()
-        .filter_map(|t| parse_lpa(&t, fs, vw, vh))
-        .collect();
-    match vals.as_slice() {
-        [a] => TaffyRect {
-            top: *a,
-            right: *a,
-            bottom: *a,
-            left: *a,
-        },
-        [v, h] => TaffyRect {
-            top: *v,
-            right: *h,
-            bottom: *v,
-            left: *h,
-        },
-        [t, h, b] => TaffyRect {
-            top: *t,
-            right: *h,
-            bottom: *b,
-            left: *h,
-        },
-        [t, r, b, l] => TaffyRect {
-            top: *t,
-            right: *r,
-            bottom: *b,
-            left: *l,
-        },
-        _ => TaffyRect::zero(),
-    }
-}
-
-fn parse_align_items(raw: &str) -> Option<AlignItems> {
-    Some(match raw.trim().to_ascii_lowercase().as_str() {
-        "start" => AlignItems::START,
-        "end" => AlignItems::END,
-        "flex-start" => AlignItems::FLEX_START,
-        "flex-end" => AlignItems::FLEX_END,
-        "center" => AlignItems::CENTER,
-        "baseline" => AlignItems::BASELINE,
-        "stretch" => AlignItems::STRETCH,
-        _ => return None,
-    })
-}
-
-fn parse_justify_content(raw: &str) -> Option<JustifyContent> {
-    Some(match raw.trim().to_ascii_lowercase().as_str() {
-        "start" => JustifyContent::START,
-        "end" => JustifyContent::END,
-        "flex-start" => JustifyContent::FLEX_START,
-        "flex-end" => JustifyContent::FLEX_END,
-        "center" => JustifyContent::CENTER,
-        "stretch" => JustifyContent::STRETCH,
-        "space-between" => JustifyContent::SPACE_BETWEEN,
-        "space-evenly" => JustifyContent::SPACE_EVENLY,
-        "space-around" => JustifyContent::SPACE_AROUND,
-        _ => return None,
-    })
-}
-
-fn parse_grid_tracks(raw: &str, fs: f32, vw: f32, vh: f32) -> Vec<GridTemplateComponent<String>> {
-    let mut out = Vec::new();
-    for tok in split_css_tokens(raw) {
-        let lower = tok.to_ascii_lowercase();
-        if let Some(inner) = lower
-            .strip_prefix("repeat(")
-            .and_then(|s| s.strip_suffix(')'))
-        {
-            if let Some((cnt_str, track_str)) = inner.split_once(',') {
-                if let Ok(n) = cnt_str.trim().parse::<u16>() {
-                    let inner_tracks: Vec<TrackSizingFunction> = split_css_tokens(track_str)
-                        .into_iter()
-                        .filter_map(|t| parse_track_fn(&t, fs, vw, vh))
-                        .collect();
-                    if !inner_tracks.is_empty() {
-                        out.push(repeat(n, inner_tracks));
-                        continue;
-                    }
-                }
-            }
-        }
-        if let Some(tf) = parse_track_fn(&tok, fs, vw, vh) {
-            out.push(GridTemplateComponent::Single(tf));
-        }
-    }
-    out
-}
-
-fn parse_track_fn(tok: &str, fs: f32, vw: f32, vh: f32) -> Option<TrackSizingFunction> {
-    let s = tok.trim().to_ascii_lowercase();
-    if let Some(inner) = s.strip_prefix("minmax(").and_then(|x| x.strip_suffix(')')) {
-        if let Some((min_s, max_s)) = inner.split_once(',') {
-            let min = parse_min_track(min_s.trim(), fs, vw, vh)?;
-            let max = parse_max_track(max_s.trim(), fs, vw, vh)?;
-            return Some(TrackSizingFunction { min, max });
-        }
-    }
-    if let Some(f) = s
-        .strip_suffix("fr")
-        .and_then(|v| v.trim().parse::<f32>().ok())
-    {
-        return Some(fr(f));
-    }
-    if s == "auto" {
-        return Some(TrackSizingFunction::AUTO);
-    }
-    if let Some(p) = s
-        .strip_suffix('%')
-        .and_then(|v| v.trim().parse::<f32>().ok())
-    {
-        return Some(percent(p / 100.0));
-    }
-    parse_length_px(&s, fs, vw, vh).map(length)
-}
-
-fn parse_min_track(s: &str, fs: f32, vw: f32, vh: f32) -> Option<MinTrackSizingFunction> {
-    if s == "auto" {
-        return Some(MinTrackSizingFunction::AUTO);
-    }
-    if s == "min-content" {
-        return Some(MinTrackSizingFunction::MIN_CONTENT);
-    }
-    if s == "max-content" {
-        return Some(MinTrackSizingFunction::MAX_CONTENT);
-    }
-    if let Some(p) = s
-        .strip_suffix('%')
-        .and_then(|v| v.trim().parse::<f32>().ok())
-    {
-        return Some(MinTrackSizingFunction::percent(p / 100.0));
-    }
-    parse_length_px(s, fs, vw, vh).map(MinTrackSizingFunction::length)
-}
-
-fn parse_max_track(s: &str, fs: f32, vw: f32, vh: f32) -> Option<MaxTrackSizingFunction> {
-    if s == "auto" {
-        return Some(MaxTrackSizingFunction::AUTO);
-    }
-    if let Some(f) = s
-        .strip_suffix("fr")
-        .and_then(|v| v.trim().parse::<f32>().ok())
-    {
-        return Some(MaxTrackSizingFunction::fr(f));
-    }
-    if let Some(p) = s
-        .strip_suffix('%')
-        .and_then(|v| v.trim().parse::<f32>().ok())
-    {
-        return Some(MaxTrackSizingFunction::percent(p / 100.0));
-    }
-    parse_length_px(s, fs, vw, vh).map(MaxTrackSizingFunction::length)
-}
-
-fn parse_grid_line(raw: &str) -> taffy::geometry::Line<GridPlacement<String>> {
-    let (start_s, end_s) = match raw.split_once('/') {
-        Some((a, b)) => (a.trim(), Some(b.trim())),
-        None => (raw.trim(), None),
-    };
-    let parse_p = |s: &str| -> GridPlacement<String> {
-        if let Some(rest) = s.strip_prefix("span ") {
-            if let Ok(n) = rest.trim().parse::<u16>() {
-                return GridPlacement::Span(n);
-            }
-        }
-        if let Ok(n) = s.parse::<i16>() {
-            return GridPlacement::Line(n.into());
-        }
-        GridPlacement::Auto
-    };
-    taffy::geometry::Line {
-        start: parse_p(start_s),
-        end: end_s.map_or(GridPlacement::Auto, parse_p),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Leaf measurement
-
-#[allow(clippy::too_many_arguments)]
-fn measure_with_look(
+fn measure_real(
+    rec: &BoxRecord,
     known: TaffySize<Option<f32>>,
     available: TaffySize<AvailableSpace>,
-    context: Option<&mut NodeKind>,
-    records: &[BoxRecord],
     look: &mut Look,
-    view: &login::View,
     page: &LoadedPage,
-    vw: f32,
-    vh: f32,
-) -> TaffySize<f32> {
-    let Some(NodeKind::Box(idx)) = context else {
-        return TaffySize::ZERO;
-    };
-    let rec = &records[*idx];
-    let max_w = known.width.or(match available.width {
-        AvailableSpace::Definite(w) => Some(w),
-        _ => None,
-    });
+) -> Measured {
     match rec.kind {
         BoxKind::Text => {
-            let text = rec.text.as_deref().unwrap_or("");
-            let style = text_style_from_css(&rec.style, look.brand.palette.text);
-            let block = look.text.shape(&[(text, style)], 1.0, max_w, false);
-            TaffySize {
+            let spans = draw::spans(rec, look.brand.palette.text, 1.0);
+            let block = draw::lay(&mut look.text, rec, &spans, rec.room(known, available));
+            let size = TaffySize {
                 width: known.width.unwrap_or(block.width.ceil()),
                 height: known.height.unwrap_or(block.height.ceil()),
-            }
+            };
+            (size, Text::baseline(&block))
         }
         BoxKind::Image => {
-            let (iw, ih) = rec
+            let (w, h) = rec
                 .img_src
                 .as_deref()
-                .and_then(|s| {
-                    page.images
-                        .get(s)
-                        .map(|p| (p.width() as f32, p.height() as f32))
-                        .or_else(|| {
-                            page.svg_assets
-                                .get(s)
-                                .map(|t| (t.size().width(), t.size().height()))
-                        })
-                })
+                .and_then(|s| page.picture_size(s))
                 .unwrap_or((120.0, 80.0));
-            fit_intrinsic(known, iw, ih)
+            (fit_intrinsic(known, w, h), None)
         }
         BoxKind::Svg => {
-            let (sw, sh) = rec
+            let (w, h) = rec
                 .svg_key
                 .and_then(|k| page.inline_svgs.get(&k))
-                .map(|t| (t.size().width(), t.size().height()))
-                .unwrap_or((48.0, 48.0));
-            fit_intrinsic(known, sw, sh)
+                .map_or((48.0, 48.0), |t| (t.size().width(), t.size().height()));
+            (fit_intrinsic(known, w, h), None)
         }
-        BoxKind::Slot => {
-            let slot = rec.slot_name.as_deref().unwrap_or("");
-            let (iw, ih) = measure_slot(slot, view, page, vw, vh);
-            TaffySize {
-                width: known.width.unwrap_or(iw),
-                height: known.height.unwrap_or(ih),
-            }
-        }
-        BoxKind::Element => TaffySize {
-            width: known.width.unwrap_or(0.0),
-            height: known.height.unwrap_or(0.0),
-        },
-    }
-}
-
-fn measure_approx(
-    known: TaffySize<Option<f32>>,
-    available: TaffySize<AvailableSpace>,
-    context: Option<&mut NodeKind>,
-    records: &[BoxRecord],
-) -> TaffySize<f32> {
-    let Some(NodeKind::Box(idx)) = context else {
-        return TaffySize::ZERO;
-    };
-    let rec = &records[*idx];
-    match rec.kind {
-        BoxKind::Text => {
-            let text = rec.text.as_deref().unwrap_or("");
-            let fs = rec.style.font_size.unwrap_or(16.0);
-            let char_w = fs * 0.56;
-            let raw_w = text.chars().count() as f32 * char_w;
-            let max_w = known.width.or(match available.width {
-                AvailableSpace::Definite(w) => Some(w.max(fs)),
-                _ => None,
-            });
-            let (w, lines) = match max_w {
-                Some(mw) if raw_w > mw => (mw, (raw_w / mw).ceil()),
-                _ => (raw_w, 1.0),
+        BoxKind::Marker(_) => {
+            let line = look
+                .text
+                .line_height(&draw::text_style(&rec.style, Rgb(0, 0, 0)));
+            let size = TaffySize {
+                width: known.width.unwrap_or(0.0),
+                height: known.height.unwrap_or(line),
             };
-            let lh = fs * 1.3;
-            TaffySize {
-                width: known.width.unwrap_or(w),
-                height: known.height.unwrap_or(lines * lh),
-            }
+            (size, None)
         }
-        BoxKind::Image | BoxKind::Svg => fit_intrinsic(known, 64.0, 64.0),
-        BoxKind::Slot => {
-            let def = rec.slot_name.as_deref().and_then(find_slot);
-            let (iw, ih) = def.map_or((160.0, 48.0), |d| (d.min_w, d.min_h));
-            TaffySize {
-                width: known.width.unwrap_or(iw),
-                height: known.height.unwrap_or(ih),
-            }
-        }
-        BoxKind::Element => TaffySize {
-            width: known.width.unwrap_or(0.0),
-            height: known.height.unwrap_or(0.0),
-        },
-    }
-}
-
-fn fit_intrinsic(known: TaffySize<Option<f32>>, iw: f32, ih: f32) -> TaffySize<f32> {
-    let ratio = if ih > 0.0 { iw / ih } else { 1.0 };
-    match (known.width, known.height) {
-        (Some(w), Some(h)) => TaffySize {
-            width: w,
-            height: h,
-        },
-        (Some(w), None) => TaffySize {
-            width: w,
-            height: w / ratio,
-        },
-        (None, Some(h)) => TaffySize {
-            width: h * ratio,
-            height: h,
-        },
-        (None, None) => TaffySize {
-            width: iw,
-            height: ih,
-        },
+        BoxKind::Element | BoxKind::Slot => measure_approx(rec, known, available),
     }
 }
 
@@ -1891,806 +968,6 @@ fn measure_slot(slot: &str, view: &login::View, page: &LoadedPage, vw: f32, vh: 
         "osk" => (210.0 * s, 44.0 * s),
         _ => (120.0 * s, 40.0 * s),
     }
-}
-
-// ---------------------------------------------------------------------------
-// Painting helpers
-
-fn paint_item(
-    page: &LoadedPage,
-    p: &mut Painter,
-    rec: &BoxRecord,
-    item: &PaintItem,
-    view: &login::View,
-    vw: f32,
-    vh: f32,
-) {
-    let (x, y, w, h) = (item.x, item.y, item.w, item.h);
-    if w <= 0.0 || h <= 0.0 || item.effective_opacity <= 0.01 {
-        return;
-    }
-    let fs = rec.style.font_size.unwrap_or(16.0);
-    let radius = parse_border_radius(&rec.style, fs, vw, vh).min(w.min(h) / 2.0);
-    let clip_mask = item.clip.and_then(|(cx, cy, cw, ch)| {
-        build_clip_mask(
-            p.pixmap_mut().width(),
-            p.pixmap_mut().height(),
-            cx,
-            cy,
-            cw,
-            ch,
-        )
-    });
-
-    match rec.kind {
-        BoxKind::Element => {
-            draw_box_shadow(
-                p.pixmap_mut(),
-                &rec.style,
-                x,
-                y,
-                w,
-                h,
-                radius,
-                fs,
-                vw,
-                vh,
-                item.effective_opacity,
-                clip_mask.as_ref(),
-            );
-            draw_background(
-                page,
-                p.pixmap_mut(),
-                &rec.style,
-                x,
-                y,
-                w,
-                h,
-                radius,
-                item.effective_opacity,
-                clip_mask.as_ref(),
-            );
-            draw_border(
-                p.pixmap_mut(),
-                &rec.style,
-                x,
-                y,
-                w,
-                h,
-                radius,
-                fs,
-                vw,
-                vh,
-                item.effective_opacity,
-                clip_mask.as_ref(),
-            );
-        }
-        BoxKind::Image => {
-            if let Some(src) = rec.img_src.as_deref() {
-                let fit = rec.style.get_resolved("object-fit").unwrap_or_default();
-                let rounded_mask = if radius > 0.5 {
-                    build_rounded_clip_mask(
-                        p.pixmap_mut().width(),
-                        p.pixmap_mut().height(),
-                        x,
-                        y,
-                        w,
-                        h,
-                        radius,
-                        item.clip,
-                    )
-                } else {
-                    clip_mask.clone()
-                };
-                if let Some(img) = page.images.get(src) {
-                    draw_pixmap_fit(
-                        p.pixmap_mut(),
-                        img,
-                        x,
-                        y,
-                        w,
-                        h,
-                        &fit,
-                        item.effective_opacity,
-                        rounded_mask.as_ref(),
-                    );
-                } else if let Some(svg) = page.svg_assets.get(src) {
-                    draw_svg_tree(
-                        p.pixmap_mut(),
-                        svg,
-                        x,
-                        y,
-                        w,
-                        h,
-                        item.effective_opacity,
-                        rounded_mask.as_ref(),
-                    );
-                }
-            }
-        }
-        BoxKind::Svg => {
-            if let Some(key) = rec.svg_key {
-                if let Some(svg) = page.inline_svgs.get(&key) {
-                    draw_svg_tree(
-                        p.pixmap_mut(),
-                        svg,
-                        x,
-                        y,
-                        w,
-                        h,
-                        item.effective_opacity,
-                        clip_mask.as_ref(),
-                    );
-                }
-            }
-        }
-        BoxKind::Text => {
-            if let Some(text) = rec.text.as_deref() {
-                let default_col = p.palette().text;
-                let style = text_style_from_css(&rec.style, default_col);
-                let laid = p.lay(&[(text, style)], Some(w + 1.0), false);
-                let draw_x = match rec.style.get_resolved("text-align").as_deref() {
-                    Some("center") => x + ((w - laid.width) / 2.0).max(0.0),
-                    Some("right") | Some("end") => x + (w - laid.width).max(0.0),
-                    _ => x,
-                };
-                if let Some((cx, cy, cw, ch)) = item.clip {
-                    p.put_clipped(&laid, draw_x, y, (cx, cy, cw, ch));
-                } else {
-                    p.put(&laid, draw_x, y);
-                }
-            }
-        }
-        BoxKind::Slot => {
-            if rec.style.visibility.as_deref() == Some("hidden") {
-                return;
-            }
-            // Optional slot background/border styling from author CSS.
-            draw_box_shadow(
-                p.pixmap_mut(),
-                &rec.style,
-                x,
-                y,
-                w,
-                h,
-                radius,
-                fs,
-                vw,
-                vh,
-                item.effective_opacity,
-                clip_mask.as_ref(),
-            );
-            draw_background(
-                page,
-                p.pixmap_mut(),
-                &rec.style,
-                x,
-                y,
-                w,
-                h,
-                radius,
-                item.effective_opacity,
-                clip_mask.as_ref(),
-            );
-            draw_border(
-                p.pixmap_mut(),
-                &rec.style,
-                x,
-                y,
-                w,
-                h,
-                radius,
-                fs,
-                vw,
-                vh,
-                item.effective_opacity,
-                clip_mask.as_ref(),
-            );
-
-            let theme = SlotTheme::from_style(&rec.style, p.palette(), fs, vw, vh);
-            let slot_name = rec.slot_name.as_deref().unwrap_or("");
-            let s = slot_scale(vw, vh);
-            draw_slot(p, slot_name, view, page, &theme, x, y, w, h, s);
-        }
-    }
-}
-
-fn text_style_from_css(cs: &ComputedStyle, fallback_color: Rgb) -> TextStyle {
-    let family = cs
-        .get_resolved("font-family")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let face = if family.contains("display") {
-        Face::SerifDisplay
-    } else if family.contains("serif") && !family.contains("sans") {
-        Face::Serif
-    } else {
-        Face::Sans
-    };
-    let size = cs.font_size.unwrap_or(16.0).clamp(8.0, 200.0);
-    let color = cs.color.map(Rgba::to_rgb).unwrap_or(fallback_color);
-    let mut style = TextStyle::new(face, size, color);
-    if let Some(w) = cs.get_resolved("font-weight") {
-        let weight = match w.trim().to_ascii_lowercase().as_str() {
-            "bold" => 700,
-            "semibold" | "demibold" => 600,
-            "medium" => 500,
-            "light" => 300,
-            "normal" => 400,
-            other => other.parse::<u16>().unwrap_or(400),
-        };
-        style = style.weight(weight);
-    }
-    if cs
-        .get_resolved("font-style")
-        .is_some_and(|s| s.eq_ignore_ascii_case("italic"))
-    {
-        style = style.italic();
-    }
-    if let Some(ls) = cs.get_resolved("letter-spacing") {
-        if let Some(em) = ls
-            .trim()
-            .strip_suffix("em")
-            .and_then(|v| v.parse::<f32>().ok())
-        {
-            style = style.tracking(em);
-        } else if let Some(px) = ls
-            .trim()
-            .strip_suffix("px")
-            .and_then(|v| v.parse::<f32>().ok())
-        {
-            style = style.tracking(px / size);
-        }
-    }
-    if let Some(lh) = cs.get_resolved("line-height") {
-        if let Ok(mult) = lh.trim().parse::<f32>() {
-            style = style.line_height(mult.clamp(0.7, 3.0));
-        } else if let Some(px) = lh
-            .trim()
-            .strip_suffix("px")
-            .and_then(|v| v.parse::<f32>().ok())
-        {
-            style = style.line_height((px / size).clamp(0.7, 3.0));
-        }
-    }
-    style
-}
-
-fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<SkiaPath> {
-    if w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    if r <= 0.5 {
-        return SkiaRect::from_xywh(x, y, w, h).map(PathBuilder::from_rect);
-    }
-    let r = r.min(w / 2.0).min(h / 2.0);
-    let k = 0.552_284_8 * r;
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
-    pb.close();
-    pb.finish()
-}
-
-fn build_clip_mask(pw: u32, ph: u32, x: f32, y: f32, w: f32, h: f32) -> Option<Mask> {
-    let mut mask = Mask::new(pw, ph)?;
-    let path = rounded_rect_path(x, y, w, h, 0.0)?;
-    mask.fill_path(&path, FillRule::Winding, false, Transform::identity());
-    Some(mask)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_rounded_clip_mask(
-    pw: u32,
-    ph: u32,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r: f32,
-    parent_clip: Option<(f32, f32, f32, f32)>,
-) -> Option<Mask> {
-    let (ix, iy, iw, ih) = match parent_clip {
-        Some(p) => intersect_rect(p, (x, y, w, h)),
-        None => (x, y, w, h),
-    };
-    let mut mask = Mask::new(pw, ph)?;
-    let path = rounded_rect_path(ix, iy, iw, ih, r)?;
-    mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
-    Some(mask)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_box_shadow(
-    pixmap: &mut Pixmap,
-    cs: &ComputedStyle,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    radius: f32,
-    fs: f32,
-    vw: f32,
-    vh: f32,
-    opacity: f32,
-    clip: Option<&Mask>,
-) {
-    let Some(raw) = cs.get_resolved("box-shadow") else {
-        return;
-    };
-    if raw == "none" {
-        return;
-    }
-    for shadow in split_top_level_commas(&raw) {
-        let toks = split_css_tokens(&shadow);
-        if toks.iter().any(|t| t.eq_ignore_ascii_case("inset")) {
-            continue;
-        }
-        let mut nums = Vec::new();
-        let mut color = Rgba {
-            r: 0,
-            g: 0,
-            b: 0,
-            a: 90,
-        };
-        for t in &toks {
-            if let Some(c) = parse_color(t) {
-                color = c;
-            } else if let Some(px) = parse_length_px(t, fs, vw, vh) {
-                nums.push(px);
-            }
-        }
-        if nums.len() < 2 {
-            continue;
-        }
-        let ox = nums[0];
-        let oy = nums[1];
-        let blur = nums.get(2).copied().unwrap_or(0.0).max(0.0);
-        let spread = nums.get(3).copied().unwrap_or(0.0);
-        let layers = if blur > 1.0 { 4usize } else { 1usize };
-        for i in (0..layers).rev() {
-            let t = (i + 1) as f32 / layers as f32;
-            let expand = spread + blur * t;
-            let alpha = ((f32::from(color.a) * opacity) / (layers as f32 * 0.85)).min(255.0) as u8;
-            if let Some(path) = rounded_rect_path(
-                x + ox - expand * 0.5,
-                y + oy - expand * 0.5,
-                w + expand,
-                h + expand,
-                radius + expand * 0.35,
-            ) {
-                let mut paint = Paint::default();
-                paint.set_color_rgba8(color.r, color.g, color.b, alpha);
-                paint.anti_alias = true;
-                pixmap.fill_path(
-                    &path,
-                    &paint,
-                    FillRule::Winding,
-                    Transform::identity(),
-                    clip,
-                );
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_background(
-    page: &LoadedPage,
-    pixmap: &mut Pixmap,
-    cs: &ComputedStyle,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    radius: f32,
-    opacity: f32,
-    clip: Option<&Mask>,
-) {
-    let Some(path) = rounded_rect_path(x, y, w, h, radius) else {
-        return;
-    };
-    if let Some(col) = cs.background_color {
-        if col.a > 0 {
-            let a = (f32::from(col.a) * opacity).round() as u8;
-            let mut paint = Paint::default();
-            paint.set_color_rgba8(col.r, col.g, col.b, a);
-            paint.anti_alias = true;
-            pixmap.fill_path(
-                &path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                clip,
-            );
-        }
-    }
-    let bg_img = cs
-        .get_resolved("background-image")
-        .or_else(|| cs.get_resolved("background"));
-    if let Some(raw) = bg_img {
-        let lower = raw.to_ascii_lowercase();
-        if let Some(start) = lower.find("linear-gradient(") {
-            if let Some(inner) = extract_func_body(&raw[start + 16..]) {
-                if let Some(shader) = build_linear_gradient(inner, x, y, w, h, opacity) {
-                    let paint = Paint {
-                        shader,
-                        anti_alias: true,
-                        ..Default::default()
-                    };
-                    pixmap.fill_path(
-                        &path,
-                        &paint,
-                        FillRule::Winding,
-                        Transform::identity(),
-                        clip,
-                    );
-                }
-            }
-        } else if let Some(start) = lower.find("radial-gradient(") {
-            if let Some(inner) = extract_func_body(&raw[start + 16..]) {
-                if let Some(shader) = build_radial_gradient(inner, x, y, w, h, opacity) {
-                    let paint = Paint {
-                        shader,
-                        anti_alias: true,
-                        ..Default::default()
-                    };
-                    pixmap.fill_path(
-                        &path,
-                        &paint,
-                        FillRule::Winding,
-                        Transform::identity(),
-                        clip,
-                    );
-                }
-            }
-        }
-        if let Some(start) = lower.find("url(") {
-            if let Some(close) = raw[start + 4..].find(')') {
-                let url = raw[start + 4..start + 4 + close]
-                    .trim()
-                    .trim_matches(|c| c == '"' || c == '\'');
-                let size_mode = cs
-                    .get_resolved("background-size")
-                    .unwrap_or_else(|| "cover".into());
-                let rounded_mask = build_rounded_clip_mask(
-                    pixmap.width(),
-                    pixmap.height(),
-                    x,
-                    y,
-                    w,
-                    h,
-                    radius,
-                    None,
-                );
-                let active_mask = rounded_mask.as_ref().or(clip);
-                if let Some(img) = page.images.get(url) {
-                    draw_pixmap_fit(pixmap, img, x, y, w, h, &size_mode, opacity, active_mask);
-                } else if let Some(svg) = page.svg_assets.get(url) {
-                    draw_svg_tree(pixmap, svg, x, y, w, h, opacity, active_mask);
-                }
-            }
-        }
-    }
-}
-
-fn build_linear_gradient<'a>(
-    inner: &str,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    opacity: f32,
-) -> Option<tiny_skia::Shader<'a>> {
-    let parts = split_top_level_commas(inner);
-    if parts.len() < 2 {
-        return None;
-    }
-    let first = parts[0].trim().to_ascii_lowercase();
-    let (angle_deg, stop_start) = if let Some(deg) = first
-        .strip_suffix("deg")
-        .and_then(|v| v.parse::<f32>().ok())
-    {
-        (deg, 1)
-    } else if first.starts_with("to ") {
-        let deg = match first.as_str() {
-            "to top" => 0.0,
-            "to right" => 90.0,
-            "to bottom" => 180.0,
-            "to left" => 270.0,
-            "to top right" | "to right top" => 45.0,
-            "to bottom right" | "to right bottom" => 135.0,
-            "to bottom left" | "to left bottom" => 225.0,
-            "to top left" | "to left top" => 315.0,
-            _ => 180.0,
-        };
-        (deg, 1)
-    } else {
-        (180.0, 0)
-    };
-    let stops = parse_gradient_stops(&parts[stop_start..], opacity)?;
-    let rad = (angle_deg - 90.0).to_radians();
-    let dx = rad.cos();
-    let dy = rad.sin();
-    let half = (dx.abs() * w + dy.abs() * h) / 2.0;
-    let cx = x + w / 2.0;
-    let cy = y + h / 2.0;
-    let p0 = tiny_skia::Point::from_xy(cx - dx * half, cy - dy * half);
-    let p1 = tiny_skia::Point::from_xy(cx + dx * half, cy + dy * half);
-    LinearGradient::new(p0, p1, stops, SpreadMode::Pad, Transform::identity())
-}
-
-fn build_radial_gradient<'a>(
-    inner: &str,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    opacity: f32,
-) -> Option<tiny_skia::Shader<'a>> {
-    let parts = split_top_level_commas(inner);
-    if parts.len() < 2 {
-        return None;
-    }
-    let stop_start = if parse_color(parts[0].split_whitespace().next().unwrap_or("")).is_none() {
-        1
-    } else {
-        0
-    };
-    let stops = parse_gradient_stops(&parts[stop_start..], opacity)?;
-    let cx = x + w / 2.0;
-    let cy = y + h / 2.0;
-    let r = w.max(h) * 0.55;
-    let center = tiny_skia::Point::from_xy(cx, cy);
-    RadialGradient::new(
-        center,
-        center,
-        r.max(1.0),
-        stops,
-        SpreadMode::Pad,
-        Transform::identity(),
-    )
-}
-
-fn parse_gradient_stops(parts: &[String], opacity: f32) -> Option<Vec<GradientStop>> {
-    let mut raw_stops: Vec<(Option<f32>, Rgba)> = Vec::new();
-    for p in parts {
-        let toks = split_css_tokens(p);
-        let Some(col) = toks.first().and_then(|t| parse_color(t)) else {
-            continue;
-        };
-        let pos = toks
-            .get(1)
-            .and_then(|t| t.strip_suffix('%'))
-            .and_then(|v| v.parse::<f32>().ok())
-            .map(|pct| (pct / 100.0).clamp(0.0, 1.0));
-        raw_stops.push((pos, col));
-    }
-    if raw_stops.len() < 2 {
-        return None;
-    }
-    let last = raw_stops.len() - 1;
-    let stops = raw_stops
-        .into_iter()
-        .enumerate()
-        .map(|(i, (pos, c))| {
-            let t = pos.unwrap_or(i as f32 / last as f32);
-            let a = (f32::from(c.a) * opacity / 255.0).clamp(0.0, 1.0);
-            GradientStop::new(
-                t,
-                tiny_skia::Color::from_rgba8(c.r, c.g, c.b, (a * 255.0).round() as u8),
-            )
-        })
-        .collect();
-    Some(stops)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_border(
-    pixmap: &mut Pixmap,
-    cs: &ComputedStyle,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    radius: f32,
-    fs: f32,
-    vw: f32,
-    vh: f32,
-    opacity: f32,
-    clip: Option<&Mask>,
-) {
-    let has_side = cs.get_resolved("border-top").is_some()
-        || cs.get_resolved("border-right").is_some()
-        || cs.get_resolved("border-bottom").is_some()
-        || cs.get_resolved("border-left").is_some();
-    if let Some(bw) = parse_border_width(cs, fs, vw, vh) {
-        if bw > 0.0 {
-            let style_str = cs
-                .get_resolved("border-style")
-                .or_else(|| cs.get_resolved("border"))
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if !(style_str.contains("none")
-                && !style_str.contains("solid")
-                && !style_str.contains("dashed"))
-            {
-                let color = cs
-                    .get_resolved("border-color")
-                    .and_then(|s| parse_color(&s))
-                    .or_else(|| {
-                        cs.get_resolved("border").and_then(|b| {
-                            split_css_tokens(&b)
-                                .into_iter()
-                                .find_map(|t| parse_color(&t))
-                        })
-                    })
-                    .unwrap_or(Rgba::rgb(255, 255, 255));
-                let a = (f32::from(color.a) * opacity).round() as u8;
-                if a > 0 {
-                    let half = bw / 2.0;
-                    if let Some(path) = rounded_rect_path(
-                        x + half,
-                        y + half,
-                        (w - bw).max(0.0),
-                        (h - bw).max(0.0),
-                        (radius - half).max(0.0),
-                    ) {
-                        let mut stroke = Stroke {
-                            width: bw,
-                            line_cap: LineCap::Round,
-                            line_join: LineJoin::Round,
-                            ..Default::default()
-                        };
-                        if style_str.contains("dashed") {
-                            stroke.dash = StrokeDash::new(vec![bw * 4.0, bw * 3.0], 0.0);
-                        }
-                        let mut paint = Paint::default();
-                        paint.set_color_rgba8(color.r, color.g, color.b, a);
-                        paint.anti_alias = true;
-                        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), clip);
-                    }
-                }
-            }
-        }
-    }
-    if !has_side {
-        return;
-    }
-    let sides = [
-        ("border-top", x, y, x + w, y),
-        ("border-right", x + w, y, x + w, y + h),
-        ("border-bottom", x, y + h, x + w, y + h),
-        ("border-left", x, y, x, y + h),
-    ];
-    for (prop, x0, y0, x1, y1) in sides {
-        let Some((bw, dashed, color)) = parse_side_border(cs, prop, fs, vw, vh) else {
-            continue;
-        };
-        if bw <= 0.0 {
-            continue;
-        }
-        let a = (f32::from(color.a) * opacity).round() as u8;
-        if a == 0 {
-            continue;
-        }
-        let half = bw / 2.0;
-        let (sx0, sy0, sx1, sy1) = match prop {
-            "border-top" => (x0, y0 + half, x1, y1 + half),
-            "border-bottom" => (x0, y0 - half, x1, y1 - half),
-            "border-left" => (x0 + half, y0, x1 + half, y1),
-            _ => (x0 - half, y0, x1 - half, y1),
-        };
-        let mut pb = PathBuilder::new();
-        pb.move_to(sx0, sy0);
-        pb.line_to(sx1, sy1);
-        if let Some(path) = pb.finish() {
-            let mut stroke = Stroke {
-                width: bw,
-                ..Default::default()
-            };
-            if dashed {
-                stroke.dash = StrokeDash::new(vec![bw * 4.0, bw * 3.0], 0.0);
-            }
-            let mut paint = Paint::default();
-            paint.set_color_rgba8(color.r, color.g, color.b, a);
-            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), clip);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_pixmap_fit(
-    dst: &mut Pixmap,
-    src: &Pixmap,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    fit: &str,
-    opacity: f32,
-    clip: Option<&Mask>,
-) {
-    let (sw, sh) = (src.width() as f32, src.height() as f32);
-    if sw <= 0.0 || sh <= 0.0 {
-        return;
-    }
-    let (sx, sy, ox, oy) = match fit.trim() {
-        "contain" => {
-            let s = (w / sw).min(h / sh);
-            (s, s, x + (w - sw * s) / 2.0, y + (h - sh * s) / 2.0)
-        }
-        "fill" => (w / sw, h / sh, x, y),
-        _ => {
-            // cover (default)
-            let s = (w / sw).max(h / sh);
-            (s, s, x + (w - sw * s) / 2.0, y + (h - sh * s) / 2.0)
-        }
-    };
-    let paint = PixmapPaint {
-        opacity: opacity.clamp(0.0, 1.0),
-        quality: FilterQuality::Bilinear,
-        ..Default::default()
-    };
-    dst.draw_pixmap(
-        0,
-        0,
-        src.as_ref(),
-        &paint,
-        Transform::from_scale(sx, sy).post_translate(ox, oy),
-        clip,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_svg_tree(
-    dst: &mut Pixmap,
-    tree: &resvg::usvg::Tree,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    opacity: f32,
-    clip: Option<&Mask>,
-) {
-    let tw = w.round().max(1.0) as u32;
-    let th = h.round().max(1.0) as u32;
-    let mut tmp = match Pixmap::new(tw, th) {
-        Some(p) => p,
-        None => return,
-    };
-    let (sw, sh) = (tree.size().width(), tree.size().height());
-    if sw <= 0.0 || sh <= 0.0 {
-        return;
-    }
-    let scale = (w / sw).min(h / sh);
-    let ox = (w - sw * scale) / 2.0;
-    let oy = (h - sh * scale) / 2.0;
-    // Bridge tiny-skia 0.11 buffer into resvg's re-exported tiny-skia 0.12 PixmapMut.
-    if let Some(mut resvg_pm) = resvg::tiny_skia::PixmapMut::from_bytes(tmp.data_mut(), tw, th) {
-        let tf = resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(ox, oy);
-        resvg::render(tree, tf, &mut resvg_pm);
-    }
-    let paint = PixmapPaint {
-        opacity: opacity.clamp(0.0, 1.0),
-        quality: FilterQuality::Bilinear,
-        ..Default::default()
-    };
-    dst.draw_pixmap(
-        x.round() as i32,
-        y.round() as i32,
-        tmp.as_ref(),
-        &paint,
-        Transform::identity(),
-        clip,
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2756,23 +1033,20 @@ impl SlotTheme {
 
     fn from_style(cs: &ComputedStyle, pal: Palette, fs: f32, vw: f32, vh: f32) -> Self {
         let hook = |name: &str, fallback: Rgb| -> Rgb {
-            cs.vars
-                .get(name)
-                .and_then(|v| parse_color(v))
+            cs.var(name)
+                .and_then(|v| parse_color(&v))
                 .map(Rgba::to_rgb)
                 .unwrap_or(fallback)
         };
         let text = cs
-            .vars
-            .get("--reclogin-text")
-            .and_then(|v| parse_color(v))
+            .var("--reclogin-text")
+            .and_then(|v| parse_color(&v))
             .or(cs.color)
             .map(Rgba::to_rgb)
             .unwrap_or(pal.text);
         let radius = cs
-            .vars
-            .get("--reclogin-radius")
-            .and_then(|v| parse_length_px(v, fs, vw, vh))
+            .var("--reclogin-radius")
+            .and_then(|v| parse_length_px(&v, fs, vw, vh))
             .unwrap_or(0.0)
             .clamp(0.0, 24.0);
         Self {
@@ -4122,151 +2396,5 @@ fn draw_session_menu_overlay(
         }
         p.hit(x + 1.0, ry, w - 2.0, row_h, Target::SessionOption(i));
         ry += row_h;
-    }
-}
-
-fn parse_side_border(
-    cs: &ComputedStyle,
-    prop: &str,
-    fs: f32,
-    vw: f32,
-    vh: f32,
-) -> Option<(f32, bool, Rgba)> {
-    let raw = cs.get_resolved(prop)?;
-    let lower = raw.to_ascii_lowercase();
-    if lower.trim() == "none" || lower.trim() == "0" {
-        return Some((0.0, false, Rgba::TRANSPARENT));
-    }
-    let toks = split_css_tokens(&raw);
-    let bw = toks.iter().find_map(|t| parse_length_px(t, fs, vw, vh))?;
-    let dashed = lower.contains("dashed");
-    let color = toks
-        .iter()
-        .find_map(|t| parse_color(t))
-        .unwrap_or(Rgba::rgb(255, 255, 255));
-    Some((bw, dashed, color))
-}
-
-// ---------------------------------------------------------------------------
-// Small CSS value helpers
-
-fn parse_border_width(cs: &ComputedStyle, fs: f32, vw: f32, vh: f32) -> Option<f32> {
-    if let Some(bw) = cs.get_resolved("border-width") {
-        if let Some(px) = parse_length_px(&bw, fs, vw, vh) {
-            return Some(px);
-        }
-    }
-    if let Some(b) = cs.get_resolved("border") {
-        for tok in split_css_tokens(&b) {
-            if let Some(px) = parse_length_px(&tok, fs, vw, vh) {
-                return Some(px);
-            }
-        }
-    }
-    None
-}
-
-fn parse_border_radius(cs: &ComputedStyle, fs: f32, vw: f32, vh: f32) -> f32 {
-    cs.get_resolved("border-radius")
-        .and_then(|s| parse_length_px(s.split_whitespace().next().unwrap_or(&s), fs, vw, vh))
-        .unwrap_or(0.0)
-        .max(0.0)
-}
-
-fn split_css_tokens(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut depth = 0usize;
-    let mut quote = 0u8;
-    for ch in s.chars() {
-        if quote != 0 {
-            cur.push(ch);
-            if ch as u8 == quote {
-                quote = 0;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => {
-                quote = ch as u8;
-                cur.push(ch);
-            }
-            '(' => {
-                depth += 1;
-                cur.push(ch);
-            }
-            ')' => {
-                depth = depth.saturating_sub(1);
-                cur.push(ch);
-            }
-            c if c.is_ascii_whitespace() && depth == 0 => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            _ => cur.push(ch),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-fn split_top_level_commas(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut depth = 0usize;
-    for ch in s.chars() {
-        match ch {
-            '(' => {
-                depth += 1;
-                cur.push(ch);
-            }
-            ')' => {
-                depth = depth.saturating_sub(1);
-                cur.push(ch);
-            }
-            ',' if depth == 0 => {
-                out.push(std::mem::take(&mut cur));
-            }
-            _ => cur.push(ch),
-        }
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-fn extract_func_body(after_open_paren: &str) -> Option<&str> {
-    let mut depth = 1usize;
-    for (i, ch) in after_open_paren.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&after_open_paren[..i]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn collapse_ws(raw: &str, white_space: Option<&str>) -> String {
-    if white_space.is_some_and(|w| w.eq_ignore_ascii_case("pre")) {
-        return raw.to_string();
-    }
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn transform_text(s: &str, tt: Option<&str>) -> String {
-    match tt.map(|v| v.to_ascii_lowercase()).as_deref() {
-        Some("uppercase") => s.to_uppercase(),
-        Some("lowercase") => s.to_lowercase(),
-        _ => s.to_string(),
     }
 }

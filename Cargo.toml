@@ -1,6 +1,6 @@
 [package]
 name = "reclogin"
-version = "0.6.0"
+version = "0.7.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -52,5 +52,5 @@ cosmic-text = { version = "0.19", default-features = false, features = ["std", "
 input = { version = "0.10", default-features = false, features = ["libinput_1_19"] }
 xkbcommon = { version = "0.9", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-fontdb = { version = "0.23", default-features = false, features = ["std"] }
+fontdb = { version = "0.23", default-features = false, features = ["std", "memmap"] }
 ttf-parser = { version = "0.25", default-features = false, features = ["std"] }

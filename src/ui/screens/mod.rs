@@ -65,6 +65,10 @@ pub enum Target {
     /// A key of the on-screen keyboard.
     Key(crate::ui::osk::KeyId),
     Power(PowerAction),
+    /// A summary or link of the Agent Page (`Element::uid`).
+    Page(usize),
+    /// A slot's own area beside its controls: a press there does nothing.
+    Slot,
     /// "End the guest session" on the screen of a running guest session.
     EndGuest,
 }

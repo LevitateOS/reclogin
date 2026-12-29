@@ -9,6 +9,7 @@
 //!   images  [--target system|me|user:NAME] [--brand-dir DIR] [--json]
 //!   preview [--target system|me|user:NAME] (--html FILE --css FILE | --edits FILE | --version ID)
 //!           [--disclosure VALUE] [--assets-dir DIR] [--brand-dir DIR]
+//!           [--moment SECONDS] [--open] [--reduced-motion]
 //!           [--size WxH] [--preset NAME | --state FILE] [--at 'YYYY-MM-DD HH:MM'] [--preview-dir DIR] [--json]
 //!   publish --preview ID [--target system|me|user:NAME] [--preview-dir DIR] [--brand-dir DIR] [--json]
 //!   remove  --confirm [--target system|me|user:NAME] [--json]
@@ -51,6 +52,8 @@ Commands:
   list     List editable login pages (system + calling user).
   images   List local images available for `brand/...` and `assets/...`.
   preview  Validate, render a PNG preview, and save it privately (24h expiry).
+           --moment SECONDS shows an animation at that time (else at rest),
+           --open opens every <details>, --reduced-motion shows it so.
   publish  Re-validate and atomically publish an exact preview id.
   remove   Archive and remove the live page, restoring the built-in login screen.
   mcp      Run a standalone stdio MCP server with Standard §6 tool names.";
@@ -107,7 +110,10 @@ impl Flags {
         let mut bools = Vec::new();
         let mut it = args.iter();
         while let Some(arg) = it.next() {
-            if matches!(arg.as_str(), "--json" | "--confirm" | "--help" | "-h") {
+            if matches!(
+                arg.as_str(),
+                "--json" | "--confirm" | "--open" | "--reduced-motion" | "--help" | "-h"
+            ) {
                 bools.push(arg.clone());
                 continue;
             }
@@ -507,6 +513,18 @@ fn cmd_preview(args: &[String]) -> Result<ExitCode> {
         None => Local::now(),
     };
 
+    let shown = Shown {
+        moment: match f.get("--moment") {
+            Some(s) => {
+                let seconds: f32 = s.parse().context("--moment needs a number of seconds")?;
+                Some(seconds.clamp(0.0, 3600.0))
+            }
+            None => None,
+        },
+        open: f.has("--open"),
+        reduced_motion: f.has("--reduced-motion"),
+    };
+
     let brand = Brand::load(&brand_dir)?;
     let (state, form, second_screen) = match f.get("--state") {
         Some(path) => {
@@ -527,6 +545,7 @@ fn cmd_preview(args: &[String]) -> Result<ExitCode> {
         &state,
         &form,
         second_screen,
+        &shown,
         now,
         (w, h),
     )?;
@@ -634,6 +653,16 @@ fn parse_size(s: &str) -> Result<(u32, u32)> {
     Ok((w, h))
 }
 
+/// What of a moving or folded page a preview shows.
+#[derive(Default)]
+struct Shown {
+    /// Seconds after the page came on the screen; `None`: at rest.
+    moment: Option<f32>,
+    /// Every `<details>` open.
+    open: bool,
+    reduced_motion: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_preview_png(
     doc: page::HtmlDoc,
@@ -644,6 +673,7 @@ fn render_preview_png(
     state: &State,
     form: &Form,
     second_screen: bool,
+    shown: &Shown,
     now: chrono::DateTime<Local>,
     size: (u32, u32),
 ) -> Result<Vec<u8>> {
@@ -659,7 +689,19 @@ fn render_preview_png(
             form,
             clock: &clock,
         };
-        loaded.draw(&mut look, &mut pixmap, &view)?;
+        let mut at =
+            page::PageView::first(&loaded.doc, state.reduced_motion || shown.reduced_motion);
+        if shown.open {
+            page::layout::each(&loaded.doc, &mut |el| {
+                if el.tag == "details" {
+                    at.open.insert(el.uid);
+                }
+            });
+        }
+        if let Some(seconds) = shown.moment {
+            at.moment = page::Moment::At(seconds);
+        }
+        loaded.draw(&mut look, &mut pixmap, &view, &at)?;
     }
     pixmap.encode_png().context("encoding preview PNG")
 }
@@ -968,6 +1010,7 @@ fn mcp_call(name: &str, args: &Value, brand_dir: &Path, preview_root: &Path) -> 
                 &state,
                 &form,
                 second_screen,
+                &Shown::default(),
                 now,
                 size,
             ) {

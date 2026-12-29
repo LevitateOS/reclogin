@@ -1,12 +1,14 @@
 //! Drawing on the processor: the brand's look loaded once, and a painter
 //! that draws in design units (1920×1080) scaled as a whole to the screen.
 
+pub mod colr;
+pub mod fonts;
 pub mod icons;
 pub mod svgpath;
 pub mod text;
 
-use anyhow::{Context, Result};
 use crate::brand::{Brand, Palette, Rgb};
+use anyhow::{Context, Result};
 use tiny_skia::{
     FillRule, FilterQuality, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, PixmapPaint,
     Rect, Stroke, StrokeDash, Transform,
@@ -416,8 +418,13 @@ impl Painter<'_> {
         }
         let (dx, dy, dw, dh) = (self.dx(x), self.dy(y), w * self.scale, h * self.scale);
         if let Some(path) = rounded_rect(dx, dy, dw, dh, r) {
-            self.pixmap
-                .fill_path(&path, &paint(color), FillRule::Winding, Transform::identity(), None);
+            self.pixmap.fill_path(
+                &path,
+                &paint(color),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     }
 
@@ -532,9 +539,7 @@ impl Painter<'_> {
                 Shape::Path(d) => {
                     let key = d.as_ptr() as usize;
                     let mut cache = self.look.icon_paths.borrow_mut();
-                    let entry = cache
-                        .entry(key)
-                        .or_insert_with(|| svgpath::parse(d));
+                    let entry = cache.entry(key).or_insert_with(|| svgpath::parse(d));
                     if let Some(path) = entry {
                         self.pixmap.stroke_path(path, &p, &stroke, transform, None);
                     }
@@ -545,7 +550,9 @@ impl Painter<'_> {
                     }
                 }
                 Shape::Rect(rx, ry, rw, rh) => {
-                    if let Some(path) = Rect::from_xywh(*rx, *ry, *rw, *rh).map(PathBuilder::from_rect) {
+                    if let Some(path) =
+                        Rect::from_xywh(*rx, *ry, *rw, *rh).map(PathBuilder::from_rect)
+                    {
                         self.pixmap.stroke_path(&path, &p, &stroke, transform, None);
                     }
                 }
@@ -622,6 +629,17 @@ impl Painter<'_> {
         self.look
             .text
             .draw(self.pixmap, &laid.block, dx, dy, Some(rect));
+    }
+
+    /// Draw shaped text at device pixels (Agent Pages).
+    pub fn draw_block(
+        &mut self,
+        block: &Block,
+        x: f32,
+        y: f32,
+        clip: Option<(i32, i32, i32, i32)>,
+    ) {
+        self.look.text.draw(self.pixmap, block, x, y, clip);
     }
 
     /// Lay out and draw one run of text at `(x, y)`; returns its size.

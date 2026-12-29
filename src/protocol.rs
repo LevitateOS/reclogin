@@ -247,6 +247,10 @@ pub struct State {
     /// Switch the display off after this many seconds without input.
     #[serde(default)]
     pub idle_seconds: Option<u64>,
+    /// The people here prefer less movement (`reduced_motion` in
+    /// `/etc/reclogin.conf`): an Agent Page shows its animations at rest.
+    #[serde(default)]
+    pub reduced_motion: bool,
 }
 
 fn default_true() -> bool {

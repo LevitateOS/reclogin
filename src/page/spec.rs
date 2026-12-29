@@ -4,6 +4,7 @@
 //! guide (`generate_guide`) read from these exact tables so documented === allowed.
 
 use super::preview::PreviewPreset;
+use super::{css, motion, values};
 
 /// Agent Page Standard version implemented here.
 pub const STANDARD_VERSION: &str = "0.1";
@@ -15,10 +16,22 @@ pub const MAX_HTML_BYTES: usize = 131_072;
 pub const MAX_CSS_BYTES: usize = 131_072;
 pub const MAX_ELEMENTS: usize = 400;
 pub const MAX_DEPTH: usize = 24;
+/// Elements times parts of selectors: what a page asks of the computer for a picture.
+pub const MAX_SELECTOR_WORK: usize = 300_000;
 pub const MAX_SVG_BYTES: usize = 65_536;
 pub const MAX_IMAGES: usize = 16;
 pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
-pub const MAX_EXTERNAL_LINKS: usize = 0;
+/// Links to websites: drawn, never opened.
+pub const MAX_EXTERNAL_LINKS: usize = 10;
+pub const MAX_LINK_BYTES: usize = 2048;
+/// Links to a place on the page itself.
+pub const MAX_PAGE_LINKS: usize = 20;
+/// What every link to a website says about itself (H12).
+pub const EXTERNAL_REL: &str = "noopener nofollow ugc";
+pub const MAX_DETAILS: usize = 12;
+pub const MAX_TABLE_ROWS: usize = 100;
+pub const MAX_TABLE_COLUMNS: usize = 20;
+pub const MAX_SPAN: usize = 20;
 pub const MAX_EDITS: usize = 50;
 pub const MAX_VERSIONS_KEPT: usize = 10;
 pub const PREVIEW_TTL_SECS: i64 = 24 * 60 * 60;
@@ -31,10 +44,15 @@ pub const GLOBAL_ATTRS: &[&str] = &[
     "class",
     "role",
     "lang",
+    "dir",
     "title",
     "aria-label",
     "aria-hidden",
 ];
+
+/// The values of `dir` and `scope`.
+pub const DIRS: &[&str] = &["ltr", "rtl", "auto"];
+pub const SCOPES: &[&str] = &["row", "col", "rowgroup", "colgroup"];
 
 pub const VOID_ELEMENTS: &[&str] = &["br", "hr", "img"];
 
@@ -71,6 +89,17 @@ pub const ALLOWED_ELEMENTS: &[(&str, &[&str])] = &[
     ("img", &["src", "alt", "width", "height"]),
     ("br", &[]),
     ("hr", &[]),
+    ("table", &[]),
+    ("caption", &[]),
+    ("thead", &[]),
+    ("tbody", &[]),
+    ("tfoot", &[]),
+    ("tr", &[]),
+    ("th", &["scope", "colspan", "rowspan"]),
+    ("td", &["colspan", "rowspan"]),
+    ("details", &["open"]),
+    ("summary", &[]),
+    ("a", &["href", "rel"]),
     ("ap-slot", &["name"]),
     (
         "svg",
@@ -299,111 +328,10 @@ pub const SLOT_STYLE_HOOKS: &[(&str, &str)] = &[
 ];
 
 // ---------------------------------------------------------------------------
-// Allowed CSS properties (H9, H15, H16, H19)
-
-pub const ALLOWED_CSS_PROPERTIES: &[&str] = &[
-    // Display & box model
-    "display",
-    "position",
-    "top",
-    "right",
-    "bottom",
-    "left",
-    "inset",
-    "z-index",
-    "box-sizing",
-    "width",
-    "height",
-    "min-width",
-    "min-height",
-    "max-width",
-    "max-height",
-    "margin",
-    "margin-top",
-    "margin-right",
-    "margin-bottom",
-    "margin-left",
-    "padding",
-    "padding-top",
-    "padding-right",
-    "padding-bottom",
-    "padding-left",
-    "overflow",
-    "overflow-x",
-    "overflow-y",
-    "visibility",
-    "opacity",
-    "pointer-events",
-    "aspect-ratio",
-    // Flexbox
-    "flex",
-    "flex-direction",
-    "flex-wrap",
-    "flex-grow",
-    "flex-shrink",
-    "flex-basis",
-    "align-items",
-    "align-self",
-    "align-content",
-    "justify-content",
-    "justify-items",
-    "justify-self",
-    "place-items",
-    "place-content",
-    "place-self",
-    "gap",
-    "row-gap",
-    "column-gap",
-    "order",
-    // CSS Grid
-    "grid-template-columns",
-    "grid-template-rows",
-    "grid-auto-columns",
-    "grid-auto-rows",
-    "grid-auto-flow",
-    "grid-column",
-    "grid-column-start",
-    "grid-column-end",
-    "grid-row",
-    "grid-row-start",
-    "grid-row-end",
-    // Background & borders
-    "background",
-    "background-color",
-    "background-image",
-    "background-size",
-    "background-position",
-    "background-repeat",
-    "border",
-    "border-top",
-    "border-right",
-    "border-bottom",
-    "border-left",
-    "border-width",
-    "border-style",
-    "border-color",
-    "border-radius",
-    "border-top-left-radius",
-    "border-top-right-radius",
-    "border-bottom-right-radius",
-    "border-bottom-left-radius",
-    "box-shadow",
-    "object-fit",
-    // Typography
-    "color",
-    "font-family",
-    "font-size",
-    "font-weight",
-    "font-style",
-    "line-height",
-    "letter-spacing",
-    "text-align",
-    "text-transform",
-    "white-space",
-];
+// Allowed CSS properties (H9, H15, H16, H19): the table is in `values.rs`
 
 pub fn is_allowed_css_property(name: &str) -> bool {
-    name.starts_with("--") || ALLOWED_CSS_PROPERTIES.contains(&name)
+    name.starts_with("--") || values::property(name).is_some()
 }
 
 /// Which MCP tool names the generated guide references.
@@ -472,12 +400,20 @@ pub fn generate_guide(tools: ToolNames, brand_images: &[String], page_assets: &[
          - CSS size: max `{MAX_CSS_BYTES}` bytes\n\
          - Total elements: max `{MAX_ELEMENTS}`\n\
          - Element nesting depth: max `{MAX_DEPTH}`\n\
+         - Elements times parts of CSS selectors (`.a .b` has two parts): max `{MAX_SELECTOR_WORK}`, so 100 elements may have 3000 parts\n\
          - Inline `<svg>` size: max `{MAX_SVG_BYTES}` bytes each\n\
          - Images per page: max `{MAX_IMAGES}` (each max `{MAX_IMAGE_BYTES}` bytes; local PNG/SVG only)\n\
-         - External links / URLs: `{MAX_EXTERNAL_LINKS}` (all remote `http:`/`https:`/`data:`/`javascript:` URLs are refused)\n\
+         - Links to websites: max `{MAX_EXTERNAL_LINKS}`; links to parts of the page: max `{MAX_PAGE_LINKS}`\n\
+         - Tables: max `{MAX_TABLE_ROWS}` rows and `{MAX_TABLE_COLUMNS}` columns; `colspan` and `rowspan` max `{MAX_SPAN}`\n\
+         - `<details>` per page: max `{MAX_DETAILS}`\n\
+         - `@keyframes` per page: max `{}`, each max `{}` places; elements that move: max `{}`; duration and delay: max `{}` seconds\n\
          - Atomic edits per call: max `{MAX_EDITS}`\n\
          - Version history kept: `{MAX_VERSIONS_KEPT}`\n\
-         - Preview expiry: `24 hours`\n\n"
+         - Preview expiry: `24 hours`\n\n",
+        motion::MAX_KEYFRAMES,
+        motion::MAX_STOPS,
+        motion::MAX_ANIMATED,
+        motion::MAX_SECONDS,
     ));
 
     out.push_str("## Protected Login Slots (`<ap-slot name=\"...\">`)\n\n");
@@ -577,22 +513,49 @@ pub fn generate_guide(tools: ToolNames, brand_images: &[String], page_assets: &[
             .join(", ")
     ));
 
-    out.push_str("## Allowed CSS Properties (H9, H15, H16, H19)\n\n");
     out.push_str(&format!(
-        "{}, plus `--*` custom properties.\n\n",
-        ALLOWED_CSS_PROPERTIES
-            .iter()
-            .map(|p| format!("`{p}`"))
-            .collect::<Vec<_>>()
-            .join(", ")
+        "## Tables, Folds, Links and Direction\n\n\
+         - `<table>` holds `<caption>`, `<thead>`, `<tbody>`, `<tfoot>` and `<tr>`; a `<tr>` holds `<th>` and `<td>`. Columns are as wide as their content asks. There is no space, padding or line between cells until you set `gap` on the table, `padding` and `border`. Give headers a `scope`: {}.\n\
+         - `<details>` opens and closes with a click, a touch, or Tab and then Enter or Space. Its first element is `<summary>`. `open` makes it start open, and `details[open]` in CSS follows what the person does. A slot in `<details>` is refused, and so is a page whose slots lose their place when one is opened. Folds that are safe by themselves but not together cannot be open together: the press that would cover a slot changes nothing.\n\
+         - `<a href=\"#id\">` brings the element with that `id` into view: it opens the `<details>` it is in, and scrolls a box with `overflow: hidden` that has no slot in it. The screen itself never scrolls.\n\
+         - `<a href=\"https://…\">` is drawn, and pressing it does nothing: the login screen has no browser, starts no program and uses no network. The check warns about each one. `rel=\"{EXTERNAL_REL}\"` is written for you. Every other address is refused.\n\
+         - Summaries and links come after the controls of the login screen in the Tab order, and the host draws a ring around the one that has the focus. Typed letters go to the password field all the time.\n\
+         - `dir` is {} on any element: the start and end of text, the order in rows, grids and tables, and the side of the fold's arrow follow it.\n\
+         - Text in other scripts and emoji is drawn with the fonts of the installed system. Set `lang` (`ja`, `zh`, `ko`) for the right shapes of shared characters.\n\n",
+        SCOPES.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", "),
+        DIRS.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", "),
     ));
-    out.push_str(
-        "- Supported selectors: tag, `.class`, `#id`, `[attr=\"val\"]`, `:root`, `*`, descendant (` `), child (`>`), comma lists (`,`).\n\
-         - Supported `@media`: `min-width`, `max-width`, `min-height`, `max-height`, `min-aspect-ratio`, `max-aspect-ratio`.\n\
-         - Supported functions: `rgb()`, `rgba()`, `hsl()`, `hsla()`, `linear-gradient()`, `radial-gradient()`, `var(--name, fallback)`, `calc()`, `min()`, `max()`, `clamp()`, local `url(\"brand/...\")` and `url(\"assets/...\")`.\n\
-         - Refused: `position: fixed`, `@import`, remote `@font-face`, `content: \"...\"` (all text must live in HTML), remote/`data:`/`javascript:` URLs, unknown properties, and unknown at-rules.\n\
-         - Contrast: protected slots require contrast ≥ 3.0 when both foreground and background colours are known; regular text warns below 4.5 (P2).\n\n",
-    );
+
+    out.push_str("## Allowed CSS Properties (H9, H15, H16, H19)\n\n");
+    out.push_str("Any other property, and any other value, is an error with its line and column. Nothing is passed over in silence.\n\n| Property | Values |\n| --- | --- |\n");
+    for p in values::PROPERTIES {
+        out.push_str(&format!("| `{}` | {} |\n", p.name, p.takes));
+    }
+    out.push_str("| `--*` | your own custom properties, for `var()` |\n\n");
+    out.push_str(&values::legend());
+    out.push_str(&format!(
+        "\n- Selectors: tag, `.class`, `#id`, `[attr]`, `[attr=\"val\"]`, `[attr~=\"val\"]`, `[attr^=\"val\"]`, `:root`, `*`, descendant (` `), child (`>`), comma lists (`,`).\n\
+         - `@media` conditions, joined with `and`: {}.\n\
+         - `!important` works. A rule inside a rule does not.\n\
+         - Refused: `position: fixed`, `@import`, `@font-face`, `content` (all text must live in HTML), addresses other than local images, unknown properties, values, functions and at-rules, also when they are written with CSS escapes.\n\
+         - Contrast: protected slots require contrast ≥ 3.0 when both foreground and background colours are known; regular text warns below 4.5 (P2).\n\
+         - Hidden text (H20): text that no state of the login screen shows gives a warning: too small, not displayed, invisible, see-through, off the screen, covered, or in the colour of what is behind it.\n\n\
+         ### Before Your CSS\n\n\
+         Unlike in a browser, elements have no margins, padding or sizes of their own: headings, lists and paragraphs look like plain text until you style them, and lists have no bullets. `box-sizing` starts as `border-box`. Only this is there: `strong`, `b`, `th` bold; `em`, `i` italic; `th`, `caption` centred; `pre` keeps its lines; `a` underlined. Text starts at 16px in the sans font of the system. An inline element with a background, border, padding or margin stays together as one box in its line. `opacity` fades each text and box on its own. The arrow of a `<summary>` is there while its `display` is not `flex` or `grid`.\n\n",
+        css::MEDIA_FEATURES.split(", ").map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", "),
+    ));
+
+    out.push_str(&format!(
+        "## Motion (P3)\n\n\
+         - `@keyframes` may change only {}. Nothing else moves, so the page is never laid out again.\n\
+         - An animation starts when its element comes on the screen. At most 30 frames a second are drawn, and none while nothing moves, the screen is off or another console is shown.\n\
+         - Refused: an animation on a slot or on an element with a slot in it, an animated element that can come over a slot at any moment, and light that changes more than {} times a second.\n\
+         - `@media (prefers-reduced-motion: reduce)` matches when the computer is set to it (`reduced_motion = on` in `/etc/reclogin.conf`). Then every animation is shown at its end and nothing moves. An animation without an end is then not shown at all.\n\
+         - Movement longer than {} seconds gives a warning: people cannot pause it here (WCAG 2.2.2).\n\n",
+        motion::KEYFRAME_PROPERTIES.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", "),
+        motion::MAX_CHANGES_PER_SECOND,
+        motion::LONG_SECONDS,
+    ));
 
     out.push_str("## Available Local Images\n\n");
     if brand_images.is_empty() && page_assets.is_empty() {

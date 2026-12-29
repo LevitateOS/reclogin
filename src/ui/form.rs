@@ -61,6 +61,8 @@ pub enum Focus {
     Power(PowerAction),
     /// "… anyway" on the power question.
     Confirm,
+    /// A summary or link of the Agent Page (`Element::uid`), after all else.
+    Page(usize),
 }
 
 /// A key, as the keyboard layout produced it.
@@ -94,6 +96,9 @@ pub enum Action {
     SwitchConsole(u32),
     /// The person picked this session (`Session::id`).
     ChooseSession(String),
+    /// Open or close a fold of the Agent Page, or follow a link in it
+    /// (`Element::uid`). It stays inside the greeter.
+    Page(usize),
     /// Switch to the next keyboard layout.
     NextLayout,
     /// Ask for a power action; `confirmed` once the person has been told
@@ -193,6 +198,8 @@ pub struct Form {
     pub next_attempt: u64,
     /// The on-screen keyboard's keys (whether it is open is in `over`).
     pub keyboard: super::osk::Osk,
+    /// The summaries and links of the Agent Page on the screen.
+    page_stops: Vec<usize>,
 }
 
 impl Form {
@@ -211,6 +218,7 @@ impl Form {
             over: Over::Nothing,
             next_attempt: 1,
             keyboard: super::osk::Osk::default(),
+            page_stops: Vec::new(),
         };
         form.row = form.first_row(state);
         form.session = form.default_session(state);
@@ -576,12 +584,13 @@ impl Form {
         attempt
     }
 
-    /// Do what a key or click asked for. [`Action::NextLayout`] is the
-    /// greeter's own: the keymap is not the form's.
+    /// Do what a key or click asked for. [`Action::NextLayout`] and
+    /// [`Action::Page`] are the greeter's own: the keymap and the page are not
+    /// the form's.
     pub fn apply(&mut self, action: Action, state: &State) -> Vec<Outgoing> {
         let send = |message| vec![Outgoing::Message(message)];
         match action {
-            Action::NextLayout => Vec::new(),
+            Action::NextLayout | Action::Page(_) => Vec::new(),
             Action::SwitchConsole(number) => send(ToDaemon::SwitchConsole { number }),
             Action::ChooseSession(id) => send(ToDaemon::ChooseSession { id }),
             Action::Power { action, confirmed } => {
@@ -775,7 +784,22 @@ impl Form {
             order.push(Focus::EndGuest);
         }
         order.extend(power_focuses(state));
+        order.extend(self.page_stops.iter().map(|uid| Focus::Page(*uid)));
         order
+    }
+
+    /// What of the Agent Page can have the focus, after it was drawn. A
+    /// focus on what is gone goes back to where the person types. `true`: the
+    /// focus moved.
+    pub fn set_page_stops(&mut self, stops: Vec<usize>, state: &State) -> bool {
+        self.page_stops = stops;
+        match self.focus {
+            Focus::Page(uid) if !self.page_stops.contains(&uid) => {
+                self.focus = self.entry_focus(state);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn move_focus(&mut self, state: &State, forward: bool) {
@@ -965,6 +989,7 @@ impl Form {
                 Focus::Session => self.open_menu(state),
                 Focus::Layout => return (state.layouts.len() > 1).then_some(Action::NextLayout),
                 Focus::Power(action) => return self.press_power(action, state),
+                Focus::Page(uid) => return Some(Action::Page(uid)),
                 Focus::Confirm | Focus::Nowhere => {}
             },
             Key::Char(' ')
@@ -976,6 +1001,7 @@ impl Form {
                         | Focus::Cancel
                         | Focus::Layout
                         | Focus::Power(_)
+                        | Focus::Page(_)
                 ) =>
             {
                 match self.focus {
@@ -986,6 +1012,7 @@ impl Form {
                     }
                     Focus::EndGuest => return Some(Action::EndGuest),
                     Focus::Cancel => return Some(Action::Cancel),
+                    Focus::Page(uid) => return Some(Action::Page(uid)),
                     _ => return self.submit(state),
                 }
             }

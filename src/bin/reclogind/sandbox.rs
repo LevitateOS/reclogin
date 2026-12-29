@@ -188,7 +188,8 @@ pub fn prepare(program: &Path, brand_dir: &Path) -> Prepared {
 /// system are left out when the rules are made.
 ///
 /// - its brand folder, and `../fonts` beside it (where `brand.rs` looks
-///   for fonts second);
+///   for fonts second), and `/usr/share/fonts`: letters of an Agent Page
+///   that ours do not have (Arabic, Japanese, emoji);
 /// - keyboard layouts: `/usr/share/X11/xkb`, and `/etc/xkb` where
 ///   libxkbcommon looks for local additions;
 /// - the compose tables for two-press characters: `/usr/share/X11/locale`;
@@ -210,6 +211,10 @@ fn allowed(program: &Path, brand_dir: &Path) -> Vec<(PathBuf, Access)> {
     let mut paths = vec![
         (brand_dir.to_path_buf(), Access::Read),
         (brand_dir.join("..").join("fonts"), Access::Read),
+        (
+            PathBuf::from(reclogin::ui::paint::fonts::SYSTEM_FONTS),
+            Access::Read,
+        ),
         (PathBuf::from(reclogin::page::SYSTEM_PAGE_DIR), Access::Read),
         (PathBuf::from(reclogin::page::USER_PAGES_DIR), Access::Read),
         (PathBuf::from("/usr/share/X11/xkb"), Access::Read),

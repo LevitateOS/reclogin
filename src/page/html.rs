@@ -11,8 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::diagnostics::{line_col, Disclosure, Problem, ProblemBag};
 use super::spec::{
-    allowed_element_attrs, find_slot, ALLOWED_SVG_ATTRS, ALLOWED_SVG_ELEMENTS, GLOBAL_ATTRS,
-    MAX_DEPTH, MAX_ELEMENTS, MAX_HTML_BYTES, MAX_IMAGES, MAX_SVG_BYTES, SLOTS, VOID_ELEMENTS,
+    allowed_element_attrs, find_slot, ALLOWED_SVG_ATTRS, ALLOWED_SVG_ELEMENTS, DIRS, EXTERNAL_REL,
+    GLOBAL_ATTRS, MAX_DEPTH, MAX_DETAILS, MAX_ELEMENTS, MAX_EXTERNAL_LINKS, MAX_HTML_BYTES,
+    MAX_IMAGES, MAX_LINK_BYTES, MAX_PAGE_LINKS, MAX_SPAN, MAX_SVG_BYTES, MAX_TABLE_COLUMNS,
+    MAX_TABLE_ROWS, SCOPES, SLOTS, VOID_ELEMENTS,
 };
 
 #[derive(Debug, Clone)]
@@ -41,6 +43,8 @@ pub struct Element {
     pub children: Vec<Node>,
     /// Raw sanitized inline SVG markup (populated only for `<svg>` elements).
     pub svg_markup: Option<String>,
+    /// Its number in the page, from 1 in the order of the source.
+    pub uid: usize,
     pub line: usize,
     pub column: usize,
 }
@@ -59,6 +63,188 @@ impl Element {
     pub fn attr(&self, name: &str) -> Option<&str> {
         self.attrs.get(name).map(String::as_str)
     }
+
+    pub fn elements(&self) -> impl Iterator<Item = &Element> {
+        self.children.iter().filter_map(|n| match n {
+            Node::Element(el) => Some(el),
+            Node::Text(_) => None,
+        })
+    }
+
+    /// `f` on this element and everything in it, in the order of the source.
+    pub fn walk<'a>(&'a self, f: &mut dyn FnMut(&'a Element)) {
+        f(self);
+        for child in self.elements() {
+            child.walk(f);
+        }
+    }
+
+    pub fn contains_slot(&self) -> bool {
+        self.tag == "ap-slot" || self.elements().any(Element::contains_slot)
+    }
+
+    /// `dir="auto"`: whether the first letter with a direction runs from
+    /// right to left. Parts with a `dir` of their own do not count.
+    pub fn first_strong_rtl(&self) -> Option<bool> {
+        self.children.iter().find_map(|n| match n {
+            Node::Text(text) => first_strong_rtl(text),
+            Node::Element(el) if el.attrs.contains_key("dir") || el.tag == "svg" => None,
+            Node::Element(el) => el.first_strong_rtl(),
+        })
+    }
+}
+
+fn first_strong_rtl(text: &str) -> Option<bool> {
+    text.chars().find(|c| c.is_alphabetic()).map(|c| {
+        matches!(u32::from(c),
+            0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
+    })
+}
+
+/// Where `<a href>` goes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Link<'a> {
+    /// An element of this page.
+    Page(&'a str),
+    /// A website; the login screen never opens it.
+    Web,
+}
+
+/// Read an `href`: an allow-list, so anything not clearly good is refused.
+pub fn read_link(href: &str) -> Result<Link<'_>, &'static str> {
+    const ONLY: &str = "only `https://…` and `#id` of an element on this page are allowed";
+    if let Some(id) = href.strip_prefix('#') {
+        if id.is_empty() || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("`#` needs the `id` of an element on this page");
+        }
+        return Ok(Link::Page(id));
+    }
+    let rest = href.strip_prefix("https://").ok_or(ONLY)?;
+    if href.len() > MAX_LINK_BYTES {
+        return Err("the address is too long");
+    }
+    if !rest
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'"' | b'\'' | b'<' | b'>' | b'`'))
+    {
+        return Err("write spaces, quotes, `\\` and letters outside ASCII in an address as `%xx`");
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..end];
+    if host.contains('@') {
+        return Err("a name or password in an address is not allowed");
+    }
+    let (name, port) = host.split_once(':').unwrap_or((host, "443"));
+    let good_name = name.split('.').all(|part| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && !part.ends_with('-')
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    if !good_name || port.parse::<u16>().is_err() {
+        return Err("the address needs a plain host name, such as `https://example.org/`");
+    }
+    Ok(Link::Web)
+}
+
+/// `colspan` and `rowspan`.
+pub fn span(el: &Element, name: &str) -> usize {
+    el.attr(name).and_then(|v| v.parse().ok()).unwrap_or(1)
+}
+
+/// One cell of a table and its place.
+pub struct Cell<'a> {
+    pub el: &'a Element,
+    pub row: usize,
+    pub col: usize,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+/// A table, laid out as HTML says: header rows first, footer rows last,
+/// every cell in the first free column.
+pub struct TablePlan<'a> {
+    pub caption: Option<&'a Element>,
+    /// `thead`, `tbody` and `tfoot`: element, first row, number of rows.
+    pub sections: Vec<(&'a Element, usize, usize)>,
+    /// Each row and the section it is in.
+    pub rows: Vec<(&'a Element, Option<&'a Element>)>,
+    pub cells: Vec<Cell<'a>>,
+    pub columns: usize,
+}
+
+pub fn plan_table(table: &Element) -> TablePlan<'_> {
+    let mut plan = TablePlan {
+        caption: table.elements().find(|e| e.tag == "caption"),
+        sections: Vec::new(),
+        rows: Vec::new(),
+        cells: Vec::new(),
+        columns: 0,
+    };
+    let of = |tag: &'static str| table.elements().filter(move |e| e.tag == tag);
+    let body = table
+        .elements()
+        .filter(|e| matches!(e.tag.as_str(), "tbody" | "tr"));
+    for part in of("thead").chain(body).chain(of("tfoot")) {
+        if part.tag == "tr" {
+            plan.rows.push((part, None));
+        } else {
+            let first = plan.rows.len();
+            plan.rows.extend(
+                part.elements()
+                    .filter(|e| e.tag == "tr")
+                    .map(|r| (r, Some(part))),
+            );
+            plan.sections.push((part, first, plan.rows.len() - first));
+        }
+    }
+    // Rows a cell above still fills, for each column.
+    let mut busy: Vec<usize> = Vec::new();
+    for r in 0..plan.rows.len() {
+        // A cell never reaches out of its section.
+        let end = plan
+            .sections
+            .iter()
+            .find(|(_, first, n)| (*first..first + n).contains(&r))
+            .map_or(plan.rows.len(), |(_, first, n)| first + n);
+        if plan.sections.iter().any(|(_, first, _)| *first == r) {
+            busy.clear();
+        }
+        let mut col = 0;
+        for el in plan.rows[r].0.elements() {
+            while busy.get(col).is_some_and(|n| *n > 0) {
+                col += 1;
+            }
+            // `rowspan="0"`: to the end of the section.
+            let rows = match span(el, "rowspan") {
+                0 => end - r,
+                n => n.min(end - r),
+            };
+            let cols = span(el, "colspan").clamp(1, MAX_SPAN);
+            if busy.len() < col + cols {
+                busy.resize(col + cols, 0);
+            }
+            for n in &mut busy[col..col + cols] {
+                *n = rows;
+            }
+            plan.cells.push(Cell {
+                el,
+                row: r,
+                col,
+                rows,
+                cols,
+            });
+            col += cols;
+            plan.columns = plan.columns.max(col);
+            if plan.columns > MAX_TABLE_COLUMNS {
+                return plan;
+            }
+        }
+        for n in &mut busy {
+            *n = n.saturating_sub(1);
+        }
+    }
+    plan
 }
 
 /// Validate and parse `source` into a canonical [`HtmlDoc`].
@@ -117,7 +303,8 @@ pub fn parse_and_validate(
             }
             continue;
         }
-        if parser.src[parser.pos..].starts_with("<!") || parser.src[parser.pos..].starts_with("<?") {
+        if parser.src[parser.pos..].starts_with("<!") || parser.src[parser.pos..].starts_with("<?")
+        {
             let start = parser.pos;
             let (line, col) = line_col(parser.src, start);
             parser.errors.push(Problem::new(
@@ -194,7 +381,9 @@ pub fn parse_and_validate(
                     let (line, col) = line_col(parser.src, start);
                     parser.errors.push(Problem::new(
                         "unexpected-closing-tag",
-                        format!("Unexpected closing tag `</{lower}>` with no matching open element."),
+                        format!(
+                            "Unexpected closing tag `</{lower}>` with no matching open element."
+                        ),
                         line,
                         col,
                     ));
@@ -216,9 +405,7 @@ pub fn parse_and_validate(
                 parser.errors.push(
                     Problem::new(
                         "too-many-elements",
-                        format!(
-                            "Page has more than {MAX_ELEMENTS} elements; simplify the markup."
-                        ),
+                        format!("Page has more than {MAX_ELEMENTS} elements; simplify the markup."),
                         line,
                         col,
                     )
@@ -261,6 +448,7 @@ pub fn parse_and_validate(
                 attrs,
                 children: Vec::new(),
                 svg_markup: None,
+                uid: parser.element_count,
                 line,
                 column: col,
             };
@@ -339,7 +527,12 @@ pub fn parse_and_validate(
     }
 
     // Root check & heading warnings (P6).
-    if roots.iter().filter(|n| matches!(n, Node::Element(_))).count() == 0 {
+    if roots
+        .iter()
+        .filter(|n| matches!(n, Node::Element(_)))
+        .count()
+        == 0
+    {
         parser.errors.push(Problem::new(
             "empty-page",
             "The Agent Page HTML contains no elements.",
@@ -359,15 +552,218 @@ pub fn parse_and_validate(
         ));
     }
 
-    if !parser.errors.is_empty() {
+    let slots = parser.slots;
+    check_structure(&roots, errors, warnings);
+
+    if !errors.is_empty() {
         return None;
     }
 
     Some(HtmlDoc {
         roots,
-        slots: parser.slots,
+        slots,
         disclosure,
     })
+}
+
+fn at(el: &Element, code: &str, text: impl Into<String>) -> Problem {
+    Problem::new(code, text, el.line, el.column)
+}
+
+/// The rules between elements: tables, folds and links.
+fn check_structure(roots: &[Node], errors: &mut ProblemBag, warnings: &mut ProblemBag) {
+    let mut all: Vec<&Element> = Vec::new();
+    for root in roots {
+        if let Node::Element(el) = root {
+            el.walk(&mut |e| all.push(e));
+        }
+    }
+    let ids: BTreeSet<&str> = all.iter().filter_map(|e| e.id()).collect();
+    let (mut folds, mut page_links, mut web_links) = (0, 0, 0);
+
+    let table_part = |tag: &str| {
+        matches!(
+            tag,
+            "caption" | "thead" | "tbody" | "tfoot" | "tr" | "th" | "td"
+        )
+    };
+    for root in roots {
+        if let Node::Element(el) = root {
+            if table_part(&el.tag) || el.tag == "summary" {
+                errors.push(at(
+                    el,
+                    "misplaced-element",
+                    format!("`<{}>` cannot stand on its own.", el.tag),
+                ));
+            }
+        }
+    }
+    for el in &all {
+        let takes: Option<&[&str]> = match el.tag.as_str() {
+            "table" => Some(&["caption", "thead", "tbody", "tfoot", "tr"]),
+            "thead" | "tbody" | "tfoot" => Some(&["tr"]),
+            "tr" => Some(&["th", "td"]),
+            _ => None,
+        };
+        for (i, child) in el.children.iter().enumerate() {
+            match child {
+                Node::Text(text) => {
+                    if takes.is_some() && !text.trim().is_empty() {
+                        errors.push(at(el, "table-structure", format!("Text cannot stand directly in `<{}>`. Put it in a `<td>` or `<th>`.", el.tag)));
+                    }
+                }
+                Node::Element(child) => {
+                    if let Some(takes) = takes {
+                        if !takes.contains(&child.tag.as_str()) {
+                            errors.push(at(
+                                child,
+                                "table-structure",
+                                format!(
+                                    "`<{}>` cannot stand directly in `<{}>`. It takes {}.",
+                                    child.tag,
+                                    el.tag,
+                                    takes
+                                        .iter()
+                                        .map(|t| format!("`<{t}>`"))
+                                        .collect::<Vec<_>>()
+                                        .join(", "),
+                                ),
+                            ));
+                        }
+                    } else if table_part(&child.tag) {
+                        errors.push(at(
+                            child,
+                            "table-structure",
+                            format!("`<{}>` belongs in a `<table>`.", child.tag),
+                        ));
+                    }
+                    if child.tag == "summary" {
+                        let first = !el.children[..i].iter().any(|n| match n {
+                            Node::Element(_) => true,
+                            Node::Text(t) => !t.trim().is_empty(),
+                        });
+                        if el.tag != "details" || !first {
+                            errors.push(at(child, "misplaced-element", "`<summary>` must be the first element in `<details>`, and be there once."));
+                        }
+                    }
+                }
+            }
+        }
+        match el.tag.as_str() {
+            "table" => {
+                for tag in ["caption", "thead", "tfoot"] {
+                    if el.elements().filter(|e| e.tag == tag).count() > 1 {
+                        errors.push(at(
+                            el,
+                            "table-structure",
+                            format!("A `<table>` has at most one `<{tag}>`."),
+                        ));
+                    }
+                }
+                let plan = plan_table(el);
+                if plan.rows.len() > MAX_TABLE_ROWS || plan.columns > MAX_TABLE_COLUMNS {
+                    errors.push(at(el, "table-too-large", format!("A table has at most {MAX_TABLE_ROWS} rows and {MAX_TABLE_COLUMNS} columns, spans counted.")));
+                }
+                if plan.cells.is_empty() {
+                    errors.push(at(
+                        el,
+                        "table-structure",
+                        "A `<table>` needs at least one `<tr>` with a `<th>` or `<td>`.",
+                    ));
+                }
+                if !plan.cells.iter().any(|c| c.el.tag == "th") {
+                    warnings.push(at(el, "table-without-headers", "This table has no `<th>`. Name its columns or rows with `<th scope=\"col\">` or `<th scope=\"row\">` (WCAG P2)."));
+                }
+            }
+            "details" => {
+                folds += 1;
+                if folds == MAX_DETAILS + 1 {
+                    errors.push(at(
+                        el,
+                        "too-many-details",
+                        format!("A page has at most {MAX_DETAILS} `<details>`."),
+                    ));
+                }
+                if !el.elements().any(|e| e.tag == "summary") {
+                    errors.push(at(el, "details-without-summary", "`<details>` needs a `<summary>` as its first element: it is what opens and closes it."));
+                }
+                el.walk(&mut |e| {
+                    if e.tag == "ap-slot" {
+                        errors.push(at(e, "slot-in-details", format!(
+                            "`<ap-slot name=\"{}\">` cannot be in `<details>`: closing it would hide the slot.",
+                            e.attr("name").unwrap_or("")
+                        )));
+                    }
+                });
+            }
+            "summary" | "a" => {
+                for child in el.elements() {
+                    child.walk(&mut |e| {
+                        if matches!(e.tag.as_str(), "a" | "details" | "summary" | "ap-slot") {
+                            errors.push(at(
+                                e,
+                                "misplaced-element",
+                                format!(
+                                    "`<{}>` cannot be in `<{}>`: a press would mean two things.",
+                                    e.tag, el.tag
+                                ),
+                            ));
+                        }
+                    });
+                }
+                if el.tag == "summary" {
+                    continue;
+                }
+                let Some(href) = el.attr("href") else {
+                    errors.push(at(
+                        el,
+                        "link-without-href",
+                        "`<a>` needs an `href`: `#id` of an element on this page, or `https://…`.",
+                    ));
+                    continue;
+                };
+                match read_link(href) {
+                    // Refused at the attribute.
+                    Err(_) => {}
+                    Ok(Link::Page(id)) => {
+                        page_links += 1;
+                        if page_links == MAX_PAGE_LINKS + 1 {
+                            errors.push(at(
+                                el,
+                                "too-many-links",
+                                format!(
+                                    "A page has at most {MAX_PAGE_LINKS} links to its own parts."
+                                ),
+                            ));
+                        }
+                        if !ids.contains(id) {
+                            errors.push(at(
+                                el,
+                                "link-target-missing",
+                                format!(
+                                    "`href=\"#{id}\"`: no element on this page has `id=\"{id}\"`."
+                                ),
+                            ));
+                        }
+                    }
+                    Ok(Link::Web) => {
+                        web_links += 1;
+                        if web_links == MAX_EXTERNAL_LINKS + 1 {
+                            errors.push(at(
+                                el,
+                                "too-many-external-links",
+                                format!(
+                                    "A page has at most {MAX_EXTERNAL_LINKS} links to websites."
+                                ),
+                            ));
+                        }
+                        warnings.push(at(el, "external-link-does-nothing", format!("The login screen cannot open a website. This link is drawn, but pressing it does nothing. Show the address as text if people need it: `{href}`.")));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Serialize a validated [`HtmlDoc`] into canonical, safe HTML (H9, 7.2).
@@ -397,7 +793,19 @@ fn write_node(out: &mut String, node: &Node) {
 fn write_element(out: &mut String, el: &Element, disclosure: Option<Disclosure>) {
     out.push('<');
     out.push_str(&el.tag);
+    let web = el.tag == "a"
+        && el
+            .attr("href")
+            .is_some_and(|h| read_link(h) == Ok(Link::Web));
+    if web {
+        out.push_str(" rel=\"");
+        out.push_str(EXTERNAL_REL);
+        out.push('"');
+    }
     for (k, v) in &el.attrs {
+        if k == "rel" {
+            continue;
+        }
         out.push(' ');
         out.push_str(k);
         out.push_str("=\"");
@@ -607,9 +1015,8 @@ impl Parser<'_> {
                     format!("Element `<{tag}>` is not allowed by the reclogin Agent Page guide."),
                 ),
             };
-            self.errors.push(
-                Problem::new(code, msg, line, col).with_param("tag", tag),
-            );
+            self.errors
+                .push(Problem::new(code, msg, line, col).with_param("tag", tag));
             return;
         };
 
@@ -705,9 +1112,7 @@ impl Parser<'_> {
                 }
                 continue;
             }
-            if !GLOBAL_ATTRS.contains(&lower.as_str())
-                && !extra_allowed.contains(&lower.as_str())
-            {
+            if !GLOBAL_ATTRS.contains(&lower.as_str()) && !extra_allowed.contains(&lower.as_str()) {
                 self.errors.push(
                     Problem::new(
                         "attr-not-allowed",
@@ -731,18 +1136,52 @@ impl Parser<'_> {
                     ));
                 }
             }
+            let bad = match (tag, lower.as_str()) {
+                (_, "dir") if !DIRS.contains(&val.as_str()) => {
+                    Some(format!("one of {}", DIRS.join(", ")))
+                }
+                ("th", "scope") if !SCOPES.contains(&val.as_str()) => {
+                    Some(format!("one of {}", SCOPES.join(", ")))
+                }
+                (_, "colspan") if !whole(val, 1, MAX_SPAN) => {
+                    Some(format!("a whole number from 1 to {MAX_SPAN}"))
+                }
+                (_, "rowspan") if !whole(val, 0, MAX_SPAN) => Some(format!(
+                    "a whole number from 1 to {MAX_SPAN}, or 0 for all rows below"
+                )),
+                ("img", "width" | "height") if !whole(val, 0, 10_000) => {
+                    Some("a whole number of pixels, without a unit".to_string())
+                }
+                _ => None,
+            };
+            if let Some(takes) = bad {
+                self.errors.push(Problem::new(
+                    "attr-value-not-allowed",
+                    format!("`{lower}=\"{val}\"` on `<{tag}>`: use {takes}."),
+                    *aline,
+                    *acol,
+                ));
+            }
+            if tag == "a" && lower == "href" {
+                if let Err(why) = read_link(val) {
+                    self.errors.push(Problem::new(
+                        "link-not-allowed",
+                        format!("Link `href=\"{}\"` refused: {why}.", val.escape_debug()),
+                        *aline,
+                        *acol,
+                    ));
+                }
+            }
             if tag == "ap-slot" && lower == "name" {
                 let slot_name = val.trim();
                 if find_slot(slot_name).is_none() {
-                    let valid = SLOTS
-                        .iter()
-                        .map(|s| s.name)
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let valid = SLOTS.iter().map(|s| s.name).collect::<Vec<_>>().join(", ");
                     self.errors.push(
                         Problem::new(
                             "unknown-slot",
-                            format!("Unknown `<ap-slot name=\"{slot_name}\">`. Valid slots: {valid}."),
+                            format!(
+                                "Unknown `<ap-slot name=\"{slot_name}\">`. Valid slots: {valid}."
+                            ),
                             *aline,
                             *acol,
                         )
@@ -1029,10 +1468,7 @@ impl Parser<'_> {
                     val
                 } else {
                     let vstart = p;
-                    while p < bytes.len()
-                        && !bytes[p].is_ascii_whitespace()
-                        && bytes[p] != b'>'
-                    {
+                    while p < bytes.len() && !bytes[p].is_ascii_whitespace() && bytes[p] != b'>' {
                         p += 1;
                     }
                     decode_entities(&self.src[vstart..p])
@@ -1050,6 +1486,11 @@ impl Parser<'_> {
             end_pos: p,
         })
     }
+}
+
+fn whole(v: &str, min: usize, max: usize) -> bool {
+    v.bytes().all(|b| b.is_ascii_digit())
+        && v.parse().is_ok_and(|n: usize| (min..=max).contains(&n))
 }
 
 fn heading_level(tag: &str) -> Option<usize> {

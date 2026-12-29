@@ -89,6 +89,7 @@ fn sample_state() -> State {
         running: Vec::new(),
         clock_24h: true,
         idle_seconds: None,
+        reduced_motion: false,
     }
 }
 
@@ -176,7 +177,8 @@ pub fn render(options: &Options) -> Result<()> {
     if let Some(page_dir) = &options.page_dir {
         let page = reclogin::page::load_and_validate_dir(page_dir, &options.brand_dir)?
             .with_context(|| format!("no Agent Page found in {}", page_dir.display()))?;
-        page.draw(&mut look, &mut pixmap, &view)?;
+        let at = reclogin::page::PageView::first(&page.doc, state.reduced_motion);
+        page.draw(&mut look, &mut pixmap, &view, &at)?;
     } else {
         let mut painter = look.begin(&mut pixmap);
         reclogin::ui::screens::draw(&mut painter, &view);
