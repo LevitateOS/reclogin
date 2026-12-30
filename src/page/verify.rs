@@ -88,9 +88,15 @@ fn fold_views(doc: &HtmlDoc, first: &PageView) -> Vec<(String, PageView)> {
 
 /// What is wrong with the slots of a picture, as the code of the problem and
 /// the slot: the rules of [`verify_drawn`], for the screen a person is at.
-pub fn slot_faults(doc: &HtmlDoc, scene: &Scene, vw: f32, vh: f32) -> BTreeSet<(String, String)> {
+pub fn slot_faults(
+    doc: &HtmlDoc,
+    scene: &Scene,
+    vw: f32,
+    vh: f32,
+    zoom: f32,
+) -> BTreeSet<(String, String)> {
     let mut out = BTreeSet::new();
-    check_slots(doc, scene, vw, vh, "", &mut |problem, slot| {
+    check_slots(doc, scene, (vw, vh, zoom), "", &mut |problem, slot| {
         out.insert((problem.code, slot.to_string()));
     });
     for (i, rec) in scene.records.iter().enumerate() {
@@ -154,6 +160,7 @@ pub fn verify_drawn(
                     sheet,
                     vw,
                     vh,
+                    zoom: 1.0,
                     root: &attrs,
                     view,
                 };
@@ -175,7 +182,7 @@ pub fn verify_drawn(
                         );
                     }
                 };
-                check_slots(doc, &scene, vw, vh, &place, &mut report);
+                check_slots(doc, &scene, (vw, vh, 1.0), &place, &mut report);
             }
         }
     }
@@ -242,8 +249,7 @@ fn preset_attrs(preset: PreviewPreset, now: chrono::DateTime<Local>) -> (Attrs, 
 fn check_slots(
     doc: &HtmlDoc,
     scene: &Scene,
-    vw: f32,
-    vh: f32,
+    (vw, vh, zoom): (f32, f32, f32),
     place: &str,
     report: &mut dyn FnMut(Problem, &str),
 ) {
@@ -269,7 +275,7 @@ fn check_slots(
         if rec.style.pointer_events.as_deref() == Some("none") {
             say("slot-disabled", "has `pointer-events: none`.".into());
         }
-        if w < def.min_w - 0.5 || h < def.min_h - 0.5 {
+        if w < def.min_w * zoom - 0.5 || h < def.min_h * zoom - 0.5 {
             say(
                 "slot-too-small",
                 format!(
@@ -369,6 +375,7 @@ fn check_motion(
                     sheet,
                     vw,
                     vh,
+                    zoom: 1.0,
                     root: &attrs,
                     view,
                 };
@@ -615,6 +622,7 @@ pub fn hidden_text(doc: &HtmlDoc, sheet: &Stylesheet, warnings: &mut ProblemBag)
                     sheet,
                     vw: *vw,
                     vh: *vh,
+                    zoom: 1.0,
                     root: &attrs,
                     view,
                 };
@@ -639,6 +647,7 @@ pub fn hidden_text(doc: &HtmlDoc, sheet: &Stylesheet, warnings: &mut ProblemBag)
                             sheet,
                             vw: *vw,
                             vh: *vh,
+                            zoom: 1.0,
                             root: &attrs,
                             view: &view,
                         };

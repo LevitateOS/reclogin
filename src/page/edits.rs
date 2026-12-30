@@ -35,13 +35,19 @@ pub fn apply_edits(
 ) -> Result<(String, String), BTreeMap<String, String>> {
     let mut errors = BTreeMap::new();
     if edits.is_empty() {
-        errors.insert("edits".to_string(), "At least one edit is required.".to_string());
+        errors.insert(
+            "edits".to_string(),
+            "At least one edit is required.".to_string(),
+        );
         return Err(errors);
     }
     if edits.len() > MAX_EDITS {
         errors.insert(
             "edits".to_string(),
-            format!("Too many edits ({}); at most {MAX_EDITS} are allowed per call.", edits.len()),
+            format!(
+                "Too many edits ({}); at most {MAX_EDITS} are allowed per call.",
+                edits.len()
+            ),
         );
         return Err(errors);
     }

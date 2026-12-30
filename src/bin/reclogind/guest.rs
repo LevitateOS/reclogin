@@ -2188,12 +2188,19 @@ fn system_records(delete: bool) -> Walk {
     if let Ok(dir) = open_dir(CRASH_DIR.as_bytes()) {
         let marker = format!(" of user {UID}\n");
         let is_guest_crash = |name: &[u8]| -> bool {
-            let Ok(name_str) = std::str::from_utf8(name) else { return false };
+            let Ok(name_str) = std::str::from_utf8(name) else {
+                return false;
+            };
             if !name_str.ends_with(".txt") {
                 return false;
             }
-            std::fs::read_to_string(std::path::Path::new(CRASH_DIR).join(name_str))
-                .is_ok_and(|text| text.lines().any(|line| line.starts_with("Process:") && line.ends_with(marker.trim_end())))
+            std::fs::read_to_string(std::path::Path::new(CRASH_DIR).join(name_str)).is_ok_and(
+                |text| {
+                    text.lines().any(|line| {
+                        line.starts_with("Process:") && line.ends_with(marker.trim_end())
+                    })
+                },
+            )
         };
         sweep_dir(dir.as_raw_fd(), &is_guest_crash);
     }

@@ -201,8 +201,8 @@ pub fn load_live(dir: &Path) -> Result<Option<LoadedFiles>> {
     reject_symlink(&css_path)?;
     let html = fs::read_to_string(&html_path)
         .with_context(|| format!("reading {}", html_path.display()))?;
-    let css = fs::read_to_string(&css_path)
-        .with_context(|| format!("reading {}", css_path.display()))?;
+    let css =
+        fs::read_to_string(&css_path).with_context(|| format!("reading {}", css_path.display()))?;
     let meta_path = dir.join("meta.json");
     let meta = if meta_path.is_file() {
         reject_symlink(&meta_path)?;
@@ -408,7 +408,11 @@ pub fn publish_to_live(
     };
 
     // Write new files atomically via temp file + rename.
-    write_file_atomic(&live_dir.join("page.html"), canonical_html.as_bytes(), 0o644)?;
+    write_file_atomic(
+        &live_dir.join("page.html"),
+        canonical_html.as_bytes(),
+        0o644,
+    )?;
     write_file_atomic(&live_dir.join("page.css"), css.as_bytes(), 0o644)?;
     let meta_json = serde_json::to_vec_pretty(&meta)?;
     write_file_atomic(&live_dir.join("meta.json"), &meta_json, 0o644)?;
@@ -543,6 +547,7 @@ fn write_file_mode(path: &Path, data: &[u8], mode: u32) -> Result<()> {
 fn write_file_atomic(path: &Path, data: &[u8], mode: u32) -> Result<()> {
     let tmp = path.with_extension("tmp");
     write_file_mode(&tmp, data, mode)?;
-    fs::rename(&tmp, path).with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()))?;
+    fs::rename(&tmp, path)
+        .with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()))?;
     Ok(())
 }

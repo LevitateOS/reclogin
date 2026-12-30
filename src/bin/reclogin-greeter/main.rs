@@ -559,7 +559,8 @@ impl Greeter {
             &view,
         );
         if let Some((x, y)) = self.soft_pointer {
-            kms::draw_arrow(&mut self.frame, x, y);
+            let size = (self.frame.width(), self.frame.height());
+            kms::draw_arrow(&mut self.frame, x, y, size);
         }
         self.screen.present(&self.frame)?;
         self.draw_others();

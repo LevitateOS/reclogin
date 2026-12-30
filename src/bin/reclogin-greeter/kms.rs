@@ -42,6 +42,7 @@ use drm::control::{
 };
 use drm::Device;
 use reclogin::log;
+use reclogin::ui::paint::zoom;
 use tiny_skia::Pixmap;
 
 const WHO: &str = "reclogin-greeter";
@@ -672,7 +673,7 @@ impl Screen {
             o.cursor_tried = true;
             let buffer = match o.cursor.take() {
                 Some(buffer) => Some(buffer),
-                None => make_cursor(&self.card).ok(),
+                None => make_cursor(&self.card, o.size()).ok(),
             };
             o.cursor = buffer;
             if let Some(buffer) = &o.cursor {
@@ -776,11 +777,11 @@ fn write_frame(card: &Card, target: &mut Target, size: (u32, u32), frame: &Pixma
     Ok(())
 }
 
-fn make_cursor(card: &Card) -> Result<DumbBuffer> {
+fn make_cursor(card: &Card, screen: (u32, u32)) -> Result<DumbBuffer> {
     let mut buffer =
         card.create_dumb_buffer((CURSOR_SIZE, CURSOR_SIZE), DrmFourcc::Argb8888, 32)?;
     let mut image = Pixmap::new(CURSOR_SIZE, CURSOR_SIZE).context("cursor image")?;
-    draw_arrow(&mut image, 1.0, 1.0);
+    draw_arrow(&mut image, 1.0, 1.0, screen);
     let pitch = buffer.pitch() as usize;
     let mut map = card.map_dumb_buffer(&mut buffer)?;
     let out = map.as_mut();
@@ -800,8 +801,10 @@ fn make_cursor(card: &Card) -> Result<DumbBuffer> {
     Ok(buffer)
 }
 
-/// The pointer: a light arrow with a dark edge, its tip at `(x, y)`.
-pub fn draw_arrow(pixmap: &mut Pixmap, x: f32, y: f32) {
+/// The pointer: a light arrow with a dark edge, its tip at `(x, y)`, as large
+/// as `screen` asks and [`CURSOR_SIZE`] holds.
+pub fn draw_arrow(pixmap: &mut Pixmap, x: f32, y: f32, screen: (u32, u32)) {
+    let k = zoom(screen.0 as f32, screen.1 as f32).min(3.0);
     let mut b = tiny_skia::PathBuilder::new();
     let points = [
         (0.0, 0.0),
@@ -814,7 +817,7 @@ pub fn draw_arrow(pixmap: &mut Pixmap, x: f32, y: f32) {
     ];
     b.move_to(x + points[0].0, y + points[0].1);
     for (px, py) in &points[1..] {
-        b.line_to(x + px, y + py);
+        b.line_to(x + px * k, y + py * k);
     }
     b.close();
     let Some(path) = b.finish() else { return };
@@ -826,7 +829,7 @@ pub fn draw_arrow(pixmap: &mut Pixmap, x: f32, y: f32) {
     let identity = tiny_skia::Transform::identity();
     pixmap.fill_path(&path, &fill, tiny_skia::FillRule::Winding, identity, None);
     let stroke = tiny_skia::Stroke {
-        width: 1.2,
+        width: 1.2 * k,
         line_join: tiny_skia::LineJoin::Round,
         ..Default::default()
     };

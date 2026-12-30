@@ -17,6 +17,24 @@ pub struct Stylesheet {
 }
 
 impl Stylesheet {
+    /// The same page with every `px` and `rem` as `by` device pixels. What
+    /// `@media` asks stays in the page's own pixels ([`Env::zoom`]).
+    pub fn zoomed(&self, by: f32) -> Stylesheet {
+        let mut sheet = self.clone();
+        for decl in sheet.rules.iter_mut().flat_map(|r| &mut r.declarations) {
+            decl.value = zoom_lengths(&decl.value, by);
+            for (_, value) in decl.set.iter_mut().flatten() {
+                *value = zoom_lengths(value, by);
+            }
+        }
+        for stop in sheet.keyframes.iter_mut().flat_map(|k| &mut k.stops) {
+            for value in stop.values.values_mut() {
+                *value = zoom_lengths(value, by);
+            }
+        }
+        sheet
+    }
+
     /// Whether the page looks different when less movement is preferred.
     pub fn asks_for_reduced_motion(&self) -> bool {
         self.rules.iter().filter_map(|r| r.media.as_ref()).any(|m| {
@@ -1082,6 +1100,7 @@ fn check_node_static(
     let env = Env {
         vw,
         vh,
+        zoom: 1.0,
         reduced: false,
         root: &BTreeMap::new(),
         open: &BTreeSet::new(),
@@ -1252,6 +1271,9 @@ fn parse_ratio(s: &str) -> Option<f32> {
 pub struct Env<'a> {
     pub vw: f32,
     pub vh: f32,
+    /// Device pixels for each `px` of the page; the stylesheet is
+    /// [`Stylesheet::zoomed`] by it.
+    pub zoom: f32,
     /// The person prefers less movement.
     pub reduced: bool,
     /// The `data-*` attributes of the root element.
@@ -1411,7 +1433,7 @@ pub fn resolve_style(
     parent: Option<&ComputedStyle>,
 ) -> ComputedStyle {
     let (vw, vh) = (env.vw, env.vh);
-    let parent_fs = parent.and_then(|p| p.font_size).unwrap_or(16.0);
+    let parent_fs = parent.and_then(|p| p.font_size).unwrap_or(16.0 * env.zoom);
     let mut vars = parent.map(|p| p.vars.clone()).unwrap_or_default();
     let mut raw: BTreeMap<String, String> = BTreeMap::new();
     if let Some(p) = parent {
@@ -1442,6 +1464,7 @@ pub fn resolve_style(
     if let Some(el) = el.filter(|el| el.tag == "img") {
         for side in ["width", "height"] {
             if let Some(n) = el.attr(side) {
+                let n = num(n).map_or(0.0, |n| n * env.zoom);
                 raw.insert(side.to_string(), format!("{n}px"));
             }
         }
@@ -1458,7 +1481,7 @@ pub fn resolve_style(
         if rule
             .media
             .as_ref()
-            .is_some_and(|mq| !mq.matches(vw, vh, env.reduced))
+            .is_some_and(|mq| !mq.matches(vw / env.zoom, vh / env.zoom, env.reduced))
         {
             continue;
         }
@@ -1523,7 +1546,8 @@ pub fn resolve_style(
         .and_then(|s| match s.strip_suffix('%') {
             Some(share) => num(share).map(|n| n / 100.0 * parent_fs),
             None => parse_length_px(s, parent_fs, vw, vh),
-        });
+        })
+        .or((env.zoom != 1.0).then_some(parent_fs));
     if let Some(px) = font_size {
         raw.insert("font-size".into(), format!("{px}px"));
     }
@@ -1619,6 +1643,42 @@ pub fn num(s: &str) -> Option<f32> {
         return None;
     }
     s.parse::<f32>().ok().filter(|n| n.is_finite())
+}
+
+/// `value` with every length in `px` or `rem` as `by` times as many pixels.
+fn zoom_lengths(value: &str, by: f32) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        let name = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+        let taken = if c == '"' {
+            // The name of a picture.
+            after.find('"').map_or(rest.len(), |i| i + 2)
+        } else if c.is_ascii_digit() || c == '.' {
+            let end = rest
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+                .unwrap_or(rest.len());
+            let word = &rest[..end];
+            let px = word
+                .strip_suffix("px")
+                .and_then(num)
+                .or_else(|| word.strip_suffix("rem").and_then(num).map(|n| n * 16.0));
+            if let Some(px) = px {
+                out.push_str(&format!("{}px", px * by));
+                rest = &rest[end..];
+                continue;
+            }
+            end
+        } else if c.is_alphabetic() || c == '#' || c == '_' || rest.starts_with("--") {
+            c.len_utf8() + after.find(|c| !name(c)).unwrap_or(after.len())
+        } else {
+            c.len_utf8()
+        };
+        out.push_str(&rest[..taken]);
+        rest = &rest[taken..];
+    }
+    out
 }
 
 /// A length in pixels: a unit, `0`, or a sum of these. Text in lower case.

@@ -27,8 +27,8 @@ use reclogin::log;
 use reclogin::protocol::Layout;
 use xkbcommon::xkb;
 
-use reclogin::ui::form::Key;
 use crate::link::Link;
+use reclogin::ui::form::Key;
 use reclogin::ui::osk::Table;
 
 const WHO: &str = "reclogin-greeter";

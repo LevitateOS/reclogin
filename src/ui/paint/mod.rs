@@ -291,6 +291,12 @@ pub struct Laid {
     pub height: f32,
 }
 
+/// Device pixels for each `px` of an Agent Page: 1 up to 1920×1080, then
+/// growing with the screen as the built-in screens do.
+pub fn zoom(w: f32, h: f32) -> f32 {
+    (w / DESIGN_W).min(h / DESIGN_H).max(1.0)
+}
+
 /// Draws in design units. Collects the areas a pointer may hit.
 pub struct Painter<'a> {
     pixmap: &'a mut Pixmap,
@@ -352,6 +358,11 @@ impl Painter<'_> {
     /// Access the underlying `Look` (fonts, brand, caches) mutably.
     pub fn look_mut(&mut self) -> &mut Look {
         self.look
+    }
+
+    /// From here on, draw in units of `scale` device pixels.
+    pub fn set_scale(&mut self, scale: f32) {
+        self.scale = scale;
     }
 
     /// The uniform scale (device pixels per design unit).

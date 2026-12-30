@@ -536,6 +536,7 @@ pub fn generate_guide(tools: ToolNames, brand_images: &[String], page_assets: &[
     out.push_str(&format!(
         "\n- Selectors: tag, `.class`, `#id`, `[attr]`, `[attr=\"val\"]`, `[attr~=\"val\"]`, `[attr^=\"val\"]`, `:root`, `*`, descendant (` `), child (`>`), comma lists (`,`).\n\
          - `@media` conditions, joined with `and`: {}.\n\
+         - On a screen larger than 1920×1080 the page and its controls grow with it: `px` and `rem` become larger, and `@media` counts in these larger pixels, so 3840×2160 is laid out as 1920×1080. Do not write rules for 4K screens.\n\
          - `!important` works. A rule inside a rule does not.\n\
          - Refused: `position: fixed`, `@import`, `@font-face`, `content` (all text must live in HTML), addresses other than local images, unknown properties, values, functions and at-rules, also when they are written with CSS escapes.\n\
          - Contrast: protected slots require contrast ≥ 3.0 when both foreground and background colours are known; regular text warns below 4.5 (P2).\n\

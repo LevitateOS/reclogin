@@ -16,7 +16,7 @@ use super::syntax::{call, commas, words};
 use super::values;
 use crate::brand::Rgb;
 use crate::ui::paint::text::{Block, Face, Flow, Span, Style as TextStyle, Text};
-use crate::ui::paint::Painter;
+use crate::ui::paint::{zoom, Painter};
 
 /// The screen a box is drawn on.
 #[derive(Clone, Copy)]
@@ -77,7 +77,7 @@ pub fn paint_picture(
     let Some(source) = rec.img_src.as_deref() else {
         return;
     };
-    let Some((sw, sh)) = page.picture_size(source) else {
+    let Some((sw, sh)) = page.picture_size(source, zoom(on.vw, on.vh)) else {
         return;
     };
     let (tw, th) = match rec.style.get("object-fit") {
@@ -132,7 +132,8 @@ pub fn text_style(cs: &ComputedStyle, fallback_color: Rgb) -> TextStyle {
     let size = cs
         .font_size
         .unwrap_or(16.0)
-        .clamp(0.01, values::MAX_FONT_PX);
+        // The page may be zoomed for a large screen.
+        .clamp(0.01, 8.0 * values::MAX_FONT_PX);
     let color = cs.color.map(Rgba::to_rgb).unwrap_or(fallback_color);
     let mut style = TextStyle::new(face, size, color);
     if let Some(w) = cs.get("font-weight") {
@@ -493,7 +494,7 @@ fn draw_background(
         }
         let source = call(picture, "url").map(|u| u.trim_matches('"'));
         let own = match source {
-            Some(source) => match page.picture_size(source) {
+            Some(source) => match page.picture_size(source, zoom(on.vw, on.vh)) {
                 Some(size) => Some(size),
                 None => continue,
             },

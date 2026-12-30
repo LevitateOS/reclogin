@@ -239,10 +239,7 @@ impl Channel {
     /// has closed. A message whose handle count differs from what it
     /// announces is an error, and the handles are closed.
     pub fn recv<M: DeserializeOwned + Framed>(&self) -> io::Result<Option<(M, Vec<OwnedFd>)>> {
-        let mut guard = self
-            .recv_buf
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.recv_buf.lock().unwrap_or_else(|e| e.into_inner());
         let buffer = guard.get_or_insert_with(|| Zeroizing::new(vec![0u8; MESSAGE_MAX]));
         let mut iov = libc::iovec {
             iov_base: buffer.as_mut_ptr().cast(),

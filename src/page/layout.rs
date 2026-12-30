@@ -195,6 +195,8 @@ pub struct Build<'a> {
     pub sheet: &'a Stylesheet,
     pub vw: f32,
     pub vh: f32,
+    /// As [`Env::zoom`].
+    pub zoom: f32,
     pub root: &'a BTreeMap<String, String>,
     pub view: &'a PageView,
 }
@@ -208,6 +210,7 @@ pub fn scene(build: &Build, measure: &mut Measure) -> Result<Scene> {
     let env = Env {
         vw: build.vw,
         vh: build.vh,
+        zoom: build.zoom,
         reduced: build.view.reduced,
         root: build.root,
         open: &build.view.open,

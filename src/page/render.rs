@@ -6,8 +6,10 @@
 //! Renders completely offline inside `reclogin-greeter`'s Landlock/seccomp
 //! sandbox with zero browser, zero JavaScript, and zero C headers.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::rc::Rc;
 
 use anyhow::Result;
 use chrono::Local;
@@ -28,7 +30,7 @@ use crate::protocol::{MessageKind, PowerAction, RunningSession, State};
 use crate::ui::form::{guest_running, Focus, Row, Screen, Shown};
 use crate::ui::paint::icons::{self, Icon};
 use crate::ui::paint::text::{Face, Style as TextStyle, Text};
-use crate::ui::paint::{Area, Look, Painter};
+use crate::ui::paint::{zoom, Area, Look, Painter};
 use crate::ui::screens::login::Line;
 use crate::ui::screens::{self, login, Target};
 use crate::ui::stage::Stage;
@@ -44,6 +46,8 @@ pub struct Moved {
 pub struct LoadedPage {
     pub doc: HtmlDoc,
     pub sheet: Stylesheet,
+    /// `sheet` for the zooms of the screens that are there.
+    zoomed: RefCell<Vec<(f32, Rc<Stylesheet>)>>,
     /// Decoded PNG assets keyed by `"brand/<file>"` or `"assets/<file>"`.
     pub(super) images: BTreeMap<String, Pixmap>,
     /// Pre-parsed SVG trees keyed by `"brand/<file>"` or `"assets/<file>"`.
@@ -123,6 +127,7 @@ impl LoadedPage {
         LoadedPage {
             doc,
             sheet,
+            zoomed: RefCell::default(),
             images,
             svg_assets,
             inline_svgs,
@@ -133,8 +138,22 @@ impl LoadedPage {
         }
     }
 
-    /// The size of a picture in pixels.
-    pub(super) fn picture_size(&self, source: &str) -> Option<(f32, f32)> {
+    /// The stylesheet with its lengths in device pixels.
+    fn sheet_at(&self, zoom: f32) -> Rc<Stylesheet> {
+        let mut all = self.zoomed.borrow_mut();
+        if let Some((_, sheet)) = all.iter().find(|(z, _)| *z == zoom) {
+            return sheet.clone();
+        }
+        if all.len() >= 4 {
+            all.remove(0);
+        }
+        let sheet = Rc::new(self.sheet.zoomed(zoom));
+        all.push((zoom, sheet.clone()));
+        sheet
+    }
+
+    /// The size of a picture in device pixels.
+    pub(super) fn picture_size(&self, source: &str, zoom: f32) -> Option<(f32, f32)> {
         let png = self
             .images
             .get(source)
@@ -145,6 +164,7 @@ impl LoadedPage {
                 .map(|t| (t.size().width(), t.size().height()))
         })
         .filter(|(w, h)| *w > 0.0 && *h > 0.0)
+        .map(|(w, h)| (w * zoom, h * zoom))
     }
 
     /// Where everything on the page is.
@@ -167,25 +187,27 @@ impl LoadedPage {
         view: &login::View,
         page: &PageView,
     ) -> Result<Scene> {
+        let zoom = zoom(vw, vh);
         let build = Build {
             doc: &self.doc,
-            sheet: &self.sheet,
+            sheet: &self.sheet_at(zoom),
             vw,
             vh,
+            zoom,
             root,
             view: page,
         };
         scene(&build, &mut |rec, known, available| {
             if rec.kind == BoxKind::Slot {
                 let slot = rec.slot_name.as_deref().unwrap_or("");
-                let (w, h) = measure_slot(slot, view, self, vw, vh);
+                let (w, h) = measure_slot(slot, view, self, vw / zoom, vh / zoom);
                 let size = TaffySize {
-                    width: known.width.unwrap_or(w),
-                    height: known.height.unwrap_or(h),
+                    width: known.width.unwrap_or(w * zoom),
+                    height: known.height.unwrap_or(h * zoom),
                 };
                 return (size, None);
             }
-            measure_real(rec, known, available, look, self)
+            measure_real(rec, known, available, look, self, zoom)
         })
     }
 
@@ -292,7 +314,13 @@ impl LoadedPage {
         states.iter().all(|root| {
             let mut faults = |page: &PageView| {
                 let scene = self.scene_in(root, look, size, view, page).ok()?;
-                Some(verify::slot_faults(&self.doc, &scene, size.0, size.1))
+                Some(verify::slot_faults(
+                    &self.doc,
+                    &scene,
+                    size.0,
+                    size.1,
+                    zoom(size.0, size.1),
+                ))
             };
             match (faults(now), faults(next)) {
                 (Some(now), Some(next)) => next.is_subset(&now),
@@ -378,35 +406,29 @@ impl LoadedPage {
                 }
             }
         }
+        // The host's own controls are drawn in the page's pixels.
+        let z = zoom(vw, vh);
+        let (pw, ph) = (vw / z, vh / z);
+        painter.set_scale(z);
         for r in ring {
-            draw_focus_ring(&mut painter, r);
+            draw_focus_ring(&mut painter, in_page(r, z));
         }
         for i in slots {
             let (rec, item) = (&scene.records[i], &scene.items[i]);
             let fs = rec.style.font_size.unwrap_or(16.0);
             let theme = SlotTheme::from_style(&rec.style, painter.palette(), fs, vw, vh);
+            let (x, y, w, h) = in_page((item.x, item.y, item.w, item.h), z);
             // A link under a slot cannot be pressed through it.
             painter.hit_raw(item.x, item.y, item.w, item.h, Target::Slot);
             if rec.visible() && item.w > 0.0 && item.h > 0.0 && item.opacity > 0.01 {
                 draw::paint_box(self, painter.pixmap_mut(), rec, item, on);
                 let name = rec.slot_name.as_deref().unwrap_or("");
-                let s = slot_scale(vw, vh);
-                draw_slot(
-                    &mut painter,
-                    name,
-                    view,
-                    self,
-                    &theme,
-                    item.x,
-                    item.y,
-                    item.w,
-                    item.h,
-                    s,
-                );
+                let s = slot_scale(pw, ph);
+                draw_slot(&mut painter, name, view, self, &theme, x, y, w, h, s);
             }
             match rec.slot_name.as_deref() {
-                Some("session") => session_anchor = Some((item.x, item.y, item.w, item.h, theme)),
-                Some("auth") => auth_anchor = Some((item.x, item.y, item.w, item.h, theme)),
+                Some("session") => session_anchor = Some((x, y, w, h, theme)),
+                Some("auth") => auth_anchor = Some((x, y, w, h, theme)),
                 _ => {}
             }
         }
@@ -418,8 +440,8 @@ impl LoadedPage {
                 &mut painter,
                 view,
                 &root_theme,
-                vw,
-                vh,
+                pw,
+                ph,
                 !self.has_layout_slot && view.state.layouts.len() > 1,
                 !self.has_osk_slot,
             );
@@ -431,7 +453,7 @@ impl LoadedPage {
             let anchor = session_anchor.as_ref().or(auth_anchor.as_ref());
             let menu_theme = anchor.map_or(&root_theme, |a| &a.4);
             let rect = anchor.map(|a| (a.0, a.1, a.2, a.3));
-            draw_session_menu_overlay(&mut painter, view, menu_theme, rect, vw, vh);
+            draw_session_menu_overlay(&mut painter, view, menu_theme, rect, pw, ph);
         }
 
         Ok(Drawn {
@@ -459,6 +481,7 @@ impl LoadedPage {
             return None;
         }
         let mut scene = self.scene(look, (vw, vh), view, page).ok()?;
+        let z = zoom(vw, vh);
         // Everywhere the animated boxes can be, with their shadows.
         let (mut x0, mut y0, mut x1, mut y1) = (vw, vh, 0.0f32, 0.0f32);
         for (rec, item) in scene
@@ -474,13 +497,13 @@ impl LoadedPage {
             // Letters can stand out of their line, and a long word out of
             // its box.
             let mut r = item.reach;
-            let mut by = 6.0;
+            let mut by = 6.0 * z;
             if rec.kind == BoxKind::Text {
                 by += rec
                     .runs
                     .iter()
                     .filter_map(|run| run.style.font_size)
-                    .fold(16.0, f32::max);
+                    .fold(16.0 * z, f32::max);
                 let over = (draw::text_width(&mut look.text, rec, item) - item.w).max(0.0);
                 r = (r.0 - over, r.1, r.2 + 2.0 * over, r.3);
             }
@@ -506,11 +529,16 @@ impl LoadedPage {
         let near_control = scene.records.iter().zip(&scene.items).any(|(rec, item)| {
             rec.kind == BoxKind::Slot
                 && (rec.style.get("box-shadow").is_some_and(|s| s != "none")
-                    || touches((item.x - 24.0, item.y - 24.0, item.w + 48.0, item.h + 48.0)))
+                    || touches((
+                        item.x - 24.0 * z,
+                        item.y - 24.0 * z,
+                        item.w + 48.0 * z,
+                        item.h + 48.0 * z,
+                    )))
         });
         if part.2 * part.3 > 0.5 * vw * vh
             || near_control
-            || (bar && y1 > vh - (0.1 * vh).max(160.0))
+            || (bar && y1 > vh - (0.1 * vh).max(160.0 * z))
         {
             return None;
         }
@@ -553,8 +581,9 @@ impl LoadedPage {
                     }
                 }
             }
+            painter.set_scale(z);
             for r in ring {
-                draw_focus_ring(&mut painter, r);
+                draw_focus_ring(&mut painter, in_page(r, z));
             }
         }
         let (left, wide) = (x0 as usize * 4, part.2 as usize * 4);
@@ -585,11 +614,13 @@ impl LoadedPage {
             state_attrs.insert("data-guest-running".to_string(), "true".to_string());
         }
         let page = PageView::first(&self.doc, state.reduced_motion);
+        let zoom = zoom(vw, vh);
         let build = Build {
             doc: &self.doc,
-            sheet: &self.sheet,
+            sheet: &self.sheet_at(zoom),
             vw,
             vh,
+            zoom,
             root: &state_attrs,
             view: &page,
         };
@@ -597,7 +628,7 @@ impl LoadedPage {
             if rec.kind == BoxKind::Slot {
                 measure_approx(rec, known, available)
             } else {
-                measure_real(rec, known, available, look, self)
+                measure_real(rec, known, available, look, self, zoom)
             }
         })?;
         let root_theme = root_theme(&scene, look, vw, vh);
@@ -872,6 +903,7 @@ fn measure_real(
     available: TaffySize<AvailableSpace>,
     look: &mut Look,
     page: &LoadedPage,
+    zoom: f32,
 ) -> Measured {
     match rec.kind {
         BoxKind::Text => {
@@ -887,8 +919,8 @@ fn measure_real(
             let (w, h) = rec
                 .img_src
                 .as_deref()
-                .and_then(|s| page.picture_size(s))
-                .unwrap_or((120.0, 80.0));
+                .and_then(|s| page.picture_size(s, zoom))
+                .unwrap_or((120.0 * zoom, 80.0 * zoom));
             (fit_intrinsic(known, w, h), None)
         }
         BoxKind::Svg => {
@@ -896,7 +928,7 @@ fn measure_real(
                 .svg_key
                 .and_then(|k| page.inline_svgs.get(&k))
                 .map_or((48.0, 48.0), |t| (t.size().width(), t.size().height()));
-            (fit_intrinsic(known, w, h), None)
+            (fit_intrinsic(known, w * zoom, h * zoom), None)
         }
         BoxKind::Marker(_) => {
             let line = look
@@ -912,6 +944,12 @@ fn measure_real(
     }
 }
 
+/// A place on the screen in the page's pixels.
+fn in_page((x, y, w, h): Rect, zoom: f32) -> Rect {
+    (x / zoom, y / zoom, w / zoom, h / zoom)
+}
+
+/// Small screens have smaller controls; [`zoom`] does the large ones.
 fn slot_scale(vw: f32, vh: f32) -> f32 {
     (vw / 1600.0).min(vh / 900.0).clamp(0.75, 1.0)
 }
@@ -1047,7 +1085,7 @@ impl SlotTheme {
         let radius = cs
             .var("--reclogin-radius")
             .and_then(|v| parse_length_px(&v, fs, vw, vh))
-            .unwrap_or(0.0)
+            .map_or(0.0, |r| r / zoom(vw, vh))
             .clamp(0.0, 24.0);
         Self {
             surface: hook("--reclogin-surface", pal.surface),
@@ -1070,7 +1108,9 @@ impl SlotTheme {
 }
 
 fn fill_rrect(p: &mut Painter, x: f32, y: f32, w: f32, h: f32, r: f32, color: Rgb) {
-    if let Some(path) = rounded_rect_path(x, y, w, h, r) {
+    let k = p.scale();
+    let (x, y, w, h) = p.to_device_rect(x, y, w, h);
+    if let Some(path) = rounded_rect_path(x, y, w, h, r * k) {
         let mut paint = Paint::default();
         paint.set_color_rgba8(color.0, color.1, color.2, 255);
         paint.anti_alias = true;
@@ -1086,6 +1126,9 @@ fn fill_rrect(p: &mut Painter, x: f32, y: f32, w: f32, h: f32, r: f32, color: Rg
 
 #[allow(clippy::too_many_arguments)]
 fn stroke_rrect(p: &mut Painter, x: f32, y: f32, w: f32, h: f32, r: f32, bw: f32, color: Rgb) {
+    let k = p.scale();
+    let (x, y, w, h) = p.to_device_rect(x, y, w, h);
+    let (r, bw) = (r * k, bw * k);
     let half = bw / 2.0;
     if let Some(path) = rounded_rect_path(
         x + half,
@@ -1108,8 +1151,10 @@ fn stroke_rrect(p: &mut Painter, x: f32, y: f32, w: f32, h: f32, r: f32, bw: f32
 
 #[allow(clippy::too_many_arguments)]
 fn stroke_dashed_rrect(p: &mut Painter, x: f32, y: f32, w: f32, h: f32, r: f32, color: Rgb) {
-    let bw = 1.0;
-    let half = 0.5;
+    let k = p.scale();
+    let (x, y, w, h) = p.to_device_rect(x, y, w, h);
+    let (r, bw) = (r * k, k);
+    let half = bw / 2.0;
     if let Some(path) = rounded_rect_path(
         x + half,
         y + half,
@@ -1122,7 +1167,7 @@ fn stroke_dashed_rrect(p: &mut Painter, x: f32, y: f32, w: f32, h: f32, r: f32, 
         paint.anti_alias = false;
         let stroke = Stroke {
             width: bw,
-            dash: StrokeDash::new(vec![3.0, 3.0], 0.0),
+            dash: StrokeDash::new(vec![3.0 * k, 3.0 * k], 0.0),
             ..Default::default()
         };
         p.pixmap_mut()
